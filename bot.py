@@ -1,4 +1,4 @@
-import os, sys, re, asyncio, threading, random, string, time, requests, json, base64, socket, io, traceback, gzip, hashlib, secrets, html
+import os, sys, re, asyncio, threading, random, string, time, requests, json, base64, socket, io, traceback, gzip, hashlib, secrets, html, difflib
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 from datetime import datetime, timedelta
@@ -85,23 +85,27 @@ MUST_JOIN_CACHE = {"data": None, "ts": 0}
 SYNC_AD_META_CACHE = {"data": None, "ts": 0}
 FILE_DOC_CACHE = {}
 JOINED_USER_CACHE = {}
+MENU_SET_CACHE = {}
+TARGET_DB_CACHE = {"idx": 0, "ts": 0}
+GROUP_SEARCH_CACHE = {"items": None, "ts": 0, "ver": -1.0}
 HOME_DATA_CACHE = {"data": None, "ts": 0, "ver": 0}
 SHELL_DATA_CACHE = {"data": None, "ts": 0, "ver": 0}
 AD_TOKENS = {}
 AD_TOKENS_LOCK = threading.Lock()
-WEB_POOL = ThreadPoolExecutor(max_workers=10)
+WEB_POOL = ThreadPoolExecutor(max_workers=16)
 TUTORIAL_DL_LOCK = threading.Lock()
 HOME_CACHE_LOCK = threading.Lock()
 _TG_HTTP_LOCAL = threading.local()
 NON_VIDEO_FILE_IDS = set()
 FILE_DB_IDX_CACHE = {}
+INDEXES_CREATED = False
 bg_task_ref = None
 
 def get_tg_http():
     sess = getattr(_TG_HTTP_LOCAL, "session", None)
     if sess is None:
         sess = requests.Session()
-        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
         _TG_HTTP_LOCAL.session = sess
@@ -126,6 +130,9 @@ def invalidate_home_cache():
     CONFIG_CACHE["ts"] = 0
     SYNC_AD_META_CACHE["data"] = None
     SYNC_AD_META_CACHE["ts"] = 0
+    GROUP_SEARCH_CACHE["items"] = None
+    GROUP_SEARCH_CACHE["ts"] = 0
+    GROUP_SEARCH_CACHE["ver"] = -1.0
     FILE_DOC_CACHE.clear()
     try:
         sync_db["config"].update_one({"_id": "settings"}, {"$set": {"cache_ver": now}}, upsert=True)
@@ -139,7 +146,7 @@ def invalidate_channel_cache():
 
 def poster_cache_put(pid, raw_bytes, mime="image/jpeg", ver=""):
     if not pid or not raw_bytes: return
-    if len(POSTER_CACHE) >= 250:
+    if len(POSTER_CACHE) >= 500:
         try: POSTER_CACHE.pop(next(iter(POSTER_CACHE)))
         except: POSTER_CACHE.clear()
     POSTER_CACHE[pid] = (raw_bytes, mime, str(ver or ""))
@@ -161,6 +168,36 @@ def get_relock_seconds(conf):
     if conf.get("vid_relock_min", 0) > 0:
         return int(conf["vid_relock_min"]) * 60
     return 0
+
+def get_doc_categories(doc):
+    if not doc: return ["All"]
+    cats = doc.get("categories")
+    if isinstance(cats, list) and cats:
+        cleaned = [str(c).strip() for c in cats if str(c).strip()]
+        if cleaned: return cleaned
+    c = str(doc.get("category") or "All").strip()
+    if not c or c == "All": return ["All"]
+    return [x.strip() for x in c.split(",") if x.strip()] or ["All"]
+
+def format_cats_str(cats):
+    cleaned = [str(c).strip() for c in (cats or []) if str(c).strip() and str(c).strip() != "All"]
+    return ", ".join(cleaned) if cleaned else "All"
+
+def get_doc_all_languages(doc):
+    if not doc: return []
+    langs = []
+    def _add(val):
+        s = str(val or "").strip()
+        if s and s not in langs:
+            langs.append(s)
+    _add(doc.get("language"))
+    for q in doc.get("qualities", []):
+        _add(q.get("lang"))
+    for s in doc.get("seasons", []):
+        for e in s.get("episodes", []):
+            for q in e.get("qualities", []):
+                _add(q.get("lang"))
+    return langs
 
 @web.before_request
 def capture_live_host():
@@ -198,6 +235,17 @@ def compress_response(response):
     except: pass
     return response
 
+async def ensure_db_indexes():
+    global INDEXES_CREATED
+    if INDEXES_CREATED: return
+    INDEXES_CREATED = True
+    try:
+        await users_col.create_index("premium_until")
+        await db["pending_deletes"].create_index("delete_at")
+        await auto_channels_col.create_index("chat_id")
+        await files_col.create_index([("type", 1), ("_id", -1)])
+    except: pass
+
 async def get_db():
     global db_client, db, users_col, files_col, cats_col, langs_col, pkgs_col, links_col, config_col
     global channels_col, coupons_col, mongos_col, tasks_col, titles_col, auto_channels_col, promotions_col, zone_ids_col, upcoming_col
@@ -210,11 +258,12 @@ async def get_db():
         tasks_col, titles_col = db["custom_tasks"], db["auto_titles"]
         auto_channels_col, promotions_col, zone_ids_col, upcoming_col = db["auto_channels"], db["promotions"], db["zone_ids"], db["upcoming"]
         posters_col, short_links_col, tutorials_col = db["posters"], db["short_links"], db["tutorials"]
+        asyncio.create_task(ensure_db_indexes())
     return db
 
 async def get_config(use_cache=True):
     now = time.time()
-    if use_cache and CONFIG_CACHE["data"] is not None and (now - CONFIG_CACHE["ts"]) < 12:
+    if use_cache and CONFIG_CACHE["data"] is not None and (now - CONFIG_CACHE["ts"]) < 15:
         return CONFIG_CACHE["data"]
     await get_db()
     conf = await config_col.find_one({"_id": "settings"})
@@ -224,6 +273,7 @@ async def get_config(use_cache=True):
             "autodel_text": "⏳ ফাইলটি নির্দিষ্ট সময় পর অটো ডিলিট হয়ে যাবে।", "frotect": False,
             "ads_on": True, "direk_wait": [5], "prem_vid_wait": 10, "task_wait_sec": 10, "monetag_wait": 4,
             "strict_ad": True, "blur_sec": 20, "brand_name": "",
+            "file_load_sec": 10, "file_load_wait": False,
             "prstep": 1, "regstep": 1, "task_step": 1,
             "start_logo": None, "start_text": "", "payment_admin": DEFAULT_ADMIN_USERNAME,
             "autovid_msg_id": None, "autovid_chat_id": None, "autovid_time_min": 0,
@@ -241,7 +291,7 @@ async def get_config(use_cache=True):
 
 async def get_must_join_channels():
     now = time.time()
-    if MUST_JOIN_CACHE["data"] is not None and (now - MUST_JOIN_CACHE["ts"]) < 30:
+    if MUST_JOIN_CACHE["data"] is not None and (now - MUST_JOIN_CACHE["ts"]) < 45:
         return MUST_JOIN_CACHE["data"]
     await get_db()
     chs = await channels_col.find({"type": "must_join"}).to_list(100)
@@ -349,6 +399,27 @@ def get_extra_dbs_sync():
     except: pass
     return dbs
 
+async def pick_least_used_db_async():
+    dbs = await get_extra_dbs_async()
+    if len(dbs) == 1:
+        return dbs[0]
+    now = time.time()
+    if (now - TARGET_DB_CACHE["ts"]) < 60 and 0 <= TARGET_DB_CACHE["idx"] < len(dbs):
+        return dbs[TARGET_DB_CACHE["idx"]]
+
+    async def _stat(i, d):
+        try:
+            s = await d.command("dbstats")
+            return i, s.get("dataSize", float('inf'))
+        except:
+            return i, float('inf')
+
+    res = await asyncio.gather(*[_stat(i, d) for i, d in enumerate(dbs)])
+    best_idx = min(res, key=lambda x: x[1])[0]
+    TARGET_DB_CACHE["idx"] = best_idx
+    TARGET_DB_CACHE["ts"] = now
+    return dbs[best_idx]
+
 async def find_file_in_all_dbs(f_id, use_cache=True):
     dbs = await get_extra_dbs_async()
     key = str(f_id)
@@ -392,12 +463,35 @@ async def find_file_in_all_dbs(f_id, use_cache=True):
             return doc, d
     return None, None
 
-async def get_all_files_across_dbs(query_filter=None):
-    all_files, q = [], query_filter or {}
-    for d in await get_extra_dbs_async():
-        try: all_files.extend(await d["files"].find(q).sort("_id", -1).to_list(None))
-        except: pass
+async def get_all_files_across_dbs(query_filter=None, projection=None):
+    q = query_filter or {}
+    dbs = await get_extra_dbs_async()
+    async def _fetch(d):
+        try:
+            return await d["files"].find(q, projection).sort("_id", -1).to_list(None)
+        except:
+            return []
+    chunks = await asyncio.gather(*[_fetch(d) for d in dbs])
+    all_files = []
+    for ch in chunks:
+        all_files.extend(ch)
     return all_files
+
+async def find_duplicate_files(name, year, is_series):
+    norm_name = re.sub(r"\s+", " ", (name or "").strip().lower())
+    if not norm_name: return []
+    norm_year = (year or "").strip().lower()
+    full_t = f"{norm_name} ({norm_year})" if norm_year else norm_name
+    qflt = {"type": "series"} if is_series else {"type": {"$ne": "series"}}
+    docs = await get_all_files_across_dbs(qflt, {"_id": 1, "title": 1, "name": 1, "year": 1, "category": 1, "categories": 1})
+    dups = []
+    for d in docs:
+        dn = re.sub(r"\s+", " ", str(d.get("name") or "").strip().lower())
+        dt = re.sub(r"\s+", " ", str(d.get("title") or "").strip().lower())
+        dy = str(d.get("year") or "").strip().lower()
+        if dt == full_t or (dn and dn == norm_name and (not norm_year or not dy or dy == norm_year)) or (not dn and dt == norm_name):
+            dups.append(d)
+    return dups
 
 def _bot_api_download_sync(file_id):
     sess = get_tg_http()
@@ -504,6 +598,7 @@ async def extract_image_from_message(client, msg):
         mime = "image/jpeg"
         if msg.document and msg.document.mime_type:
             mime = "image/jpeg" if msg.document.mime_type == "image/jpg" else msg.document.mime_type
+        raw, mime = await asyncio.to_thread(_compress_cover_bytes_sync, raw, mime)
         tg_file_id = msg.photo.file_id if msg.photo else None
         return base64.b64encode(raw).decode("utf-8"), mime, tg_file_id, None
     except Exception as e:
@@ -515,10 +610,13 @@ async def save_poster_to_mongo(target_db, poster_id, b64_data, mime="image/jpeg"
     if mime == "image/jpg": mime = "image/jpeg"
     ver = int(time.time())
     payload = {"data": b64_data, "mime": mime, "ver": ver, "created_at": datetime.utcnow().isoformat() + "Z"}
-    for d in await get_extra_dbs_async():
+    dbs = await get_extra_dbs_async()
+    async def _del_other(d):
         if d is not target_db:
             try: await d["posters"].delete_one({"_id": poster_id})
             except: pass
+    if len(dbs) > 1:
+        await asyncio.gather(*[_del_other(d) for d in dbs])
     try:
         await target_db["posters"].update_one({"_id": poster_id}, {"$set": payload}, upsert=True)
     except Exception as e:
@@ -965,6 +1063,7 @@ async def notify_new_post(client, file_doc, config):
                 await schedule_channel_delete(target, msg.id, ch["delete_min"])
         except Exception as e:
             print(f"notify_new_post auto_channel ({ch.get('chat_id')}) error: {e}", flush=True)
+
 # ==========================================
 # 3. BACKGROUND TASKS
 # ==========================================
@@ -994,7 +1093,7 @@ async def background_tasks():
             if config.get("autovid_time_min", 0) > 0 and config.get("autovid_msg_id") and (now - last_av) >= (config["autovid_time_min"] * 60):
                 last_av = time.time()
                 fc = config.get("autovid_chat_id", ADMIN_ID)
-                async for u in users_col.find():
+                async for u in users_col.find({}, {"_id": 1, "last_autovid_msg": 1}):
                     if u.get("last_autovid_msg"):
                         try: await app.delete_messages(u["_id"], u["last_autovid_msg"])
                         except: pass
@@ -1006,12 +1105,12 @@ async def background_tasks():
 
             if config.get("autopost_time_hr", 0) > 0 and (now - last_ap) >= (config["autopost_time_hr"] * 3600):
                 last_ap = time.time()
-                af = await get_all_files_across_dbs()
+                af = await get_all_files_across_dbs(projection={"_id": 1, "title": 1, "thumb_url": 1, "tg_thumb_id": 1})
                 if af:
                     idx = config.get("autopost_idx", 0) % len(af)
                     f = af[idx]
                     photo = await asyncio.to_thread(get_tg_photo, f.get("thumb_url"), f.get("tg_thumb_id"), bname)
-                    async for u in users_col.find():
+                    async for u in users_col.find({}, {"_id": 1}):
                         try:
                             btn = InlineKeyboardMarkup([[InlineKeyboardButton("🍿 WATCH NOW", web_app=WebAppInfo(url=f"{live_url}/?uid={u['_id']}"))]])
                             if photo:
@@ -1024,7 +1123,7 @@ async def background_tasks():
                     await config_col.update_one({"_id": "settings"}, {"$set": {"autopost_idx": idx + 1}})
 
             if config.get("autopost_channel") and config.get("autopost_minute", 0) > 0 and (now - last_cp) >= (config["autopost_minute"] * 60):
-                af = await get_all_files_across_dbs()
+                af = await get_all_files_across_dbs(projection={"_id": 1, "title": 1, "thumb_url": 1, "tg_thumb_id": 1})
                 if af:
                     ci = config.get("autopost_channel_idx", 0) % len(af)
                     f = af[ci]
@@ -1035,6 +1134,7 @@ async def background_tasks():
                     except Exception as e:
                         print(f"Main autopost error: {e}", flush=True)
 
+            cached_af = None
             async for ch in auto_channels_col.find():
                 c_id = ch.get("chat_id")
                 try:
@@ -1052,12 +1152,13 @@ async def background_tasks():
                 if now < next_post:
                     continue
 
-                af = await get_all_files_across_dbs()
-                if not af:
+                if cached_af is None:
+                    cached_af = await get_all_files_across_dbs(projection={"_id": 1, "title": 1, "thumb_url": 1, "tg_thumb_id": 1})
+                if not cached_af:
                     continue
 
-                ci = int(ch.get("post_idx", 0) or 0) % len(af)
-                f = af[ci]
+                ci = int(ch.get("post_idx", 0) or 0) % len(cached_af)
+                f = cached_af[ci]
                 target = parse_chat_target(c_id)
                 try:
                     msg = await send_post_to_chat(
@@ -1079,8 +1180,7 @@ async def background_tasks():
                     print(f"AutoChannel Post Error ({c_id}): {e}", flush=True)
         except Exception as e:
             print("BG Task Error:", e, flush=True)
-
-# ==========================================
+            # ==========================================
 # 4. HELPER BUILDERS (100% DYNAMIC MONGODB)
 # ==========================================
 QUALITIES = ["360p", "480p", "720p", "1080p", "4K", "HDRip"]
@@ -1119,14 +1219,23 @@ def parse_name_year(raw_text, cmd_prefix):
     m = re.match(r"^(.*?)\s+(\d{4})$", txt)
     return (m.group(1).strip(), m.group(2).strip()) if m else (txt, "")
 
-async def get_cat_markup(prefix, skip_cb, back_cb=None):
-    cats = await get_categories_list(); btns, row = [], []
+async def get_multi_cat_markup(tog_prefix, all_cb, clr_cb, done_cb, selected_cats, back_cb=None, done_label="✅ Done / Next ➡️"):
+    cats = await get_categories_list()
+    sel_set = set(selected_cats or [])
+    btns, row = [], []
     for i, cn in enumerate(cats):
-        row.append(InlineKeyboardButton(f"📂 {cn}", callback_data=f"{prefix}_{i}"))
+        mark = "✅" if cn in sel_set else "📂"
+        row.append(InlineKeyboardButton(f"{mark} {cn}", callback_data=f"{tog_prefix}_{i}"))
         if len(row) == 2: btns.append(row); row = []
     if row: btns.append(row)
-    btns.append([InlineKeyboardButton("⏭ Skip Category", callback_data=skip_cb)])
-    if back_cb: btns.append([InlineKeyboardButton("⬅️ Back", callback_data=back_cb)])
+    if cats:
+        btns.append([
+            InlineKeyboardButton("☑️ Select All", callback_data=all_cb),
+            InlineKeyboardButton("🗑 Clear All", callback_data=clr_cb)
+        ])
+    btns.append([InlineKeyboardButton(done_label, callback_data=done_cb)])
+    if back_cb:
+        btns.append([InlineKeyboardButton("⬅️ Back", callback_data=back_cb)])
     return InlineKeyboardMarkup(btns), cats
 
 async def get_lang_markup(prefix, skip_cb, back_cb=None):
@@ -1179,7 +1288,9 @@ def get_quality_lang_markup(prefix, skip_cb, finish_label="⏭ Skip / Finish", b
 def is_in_step(step_name):
     return filters.create(lambda _, __, m: admin_steps.get(m.from_user.id, {}).get("step") == step_name)
 
-async def send_initial_loading_msg(client, uid):
+async def send_initial_loading_msg(client, uid, total_sec=10):
+    if total_sec <= 0:
+        return None
     try:
         try:
             await client.send_chat_action(uid, enums.ChatAction.UPLOAD_VIDEO)
@@ -1187,23 +1298,19 @@ async def send_initial_loading_msg(client, uid):
             pass
         return await client.send_message(
             uid,
-            "⏳ **লাইভ লোডিং হচ্ছে... `10s`**\n"
+            f"⏳ **লাইভ লোডিং হচ্ছে... `{total_sec}s`**\n"
             "`[▓░░░░░░░░░] 10%`\n"
             "🚀 অনুগ্রহ করে অপেক্ষা করুন, ফাইল পাঠানো হচ্ছে..."
         )
     except:
         return None
 
-async def _live_loading_countdown(client, uid, load_msg, done_event):
-    if not load_msg:
+async def _live_loading_countdown(client, uid, load_msg, done_event, total_sec=10):
+    if not load_msg or total_sec <= 0:
         return
     spins = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-    bars = [
-        "▓░░░░░░░░░", "▓▓░░░░░░░░", "▓▓▓░░░░░░░", "▓▓▓▓░░░░░░", "▓▓▓▓▓░░░░░",
-        "▓▓▓▓▓▓░░░░", "▓▓▓▓▓▓▓░░░", "▓▓▓▓▓▓▓▓░░", "▓▓▓▓▓▓▓▓▓░", "▓▓▓▓▓▓▓▓▓▓"
-    ]
     try:
-        for sec in range(9, 0, -1):
+        for sec in range(total_sec - 1, 0, -1):
             try:
                 await asyncio.wait_for(done_event.wait(), timeout=1.0)
                 return
@@ -1211,10 +1318,11 @@ async def _live_loading_countdown(client, uid, load_msg, done_event):
                 pass
             if done_event.is_set():
                 return
-            step = 10 - sec
-            pct = min(100, (step + 1) * 10)
-            bar = bars[min(step, 9)]
-            sp = spins[step % len(spins)]
+            elapsed = total_sec - sec
+            pct = max(10, min(99, int((elapsed / total_sec) * 100)))
+            filled = max(1, min(10, round((elapsed / total_sec) * 10)))
+            bar = ("▓" * filled) + ("░" * (10 - filled))
+            sp = spins[elapsed % len(spins)]
             if sec % 3 == 0:
                 try: await client.send_chat_action(uid, enums.ChatAction.UPLOAD_VIDEO)
                 except: pass
@@ -1227,6 +1335,11 @@ async def _live_loading_countdown(client, uid, load_msg, done_event):
             except FloodWait as fw:
                 await asyncio.sleep(fw.value)
             except Exception:
+                pass
+        if not done_event.is_set():
+            try:
+                await asyncio.wait_for(done_event.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
                 pass
     except asyncio.CancelledError:
         return
@@ -1295,7 +1408,7 @@ async def deliver_cached_file(client, uid, f_id_send, title, config, file_doc=No
         return False
 
 # ==========================================
-# 5. BOT COMMANDS (START + STATS + SIMPLE CONFIG + STRICT AD + BLUR + BRAND + TUTORIALS)
+# 5. BOT COMMANDS (START + STATS + LOADTIME + SIMPLE CONFIG + STRICT AD + BLUR + BRAND + TUTORIALS)
 # ==========================================
 @app.on_message(filters.command("cancel", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_cancel(c, m): admin_steps.pop(m.from_user.id, None); await m.reply("✅ প্রসেস বাতিল করা হয়েছে!")
@@ -1309,24 +1422,27 @@ async def cmd_list(c, m):
 💡 _কমান্ডে ক্লিক করলে সরাসরি বটে রান হবে, আর কোড বক্সে ক্লিক করলে কপি হবে!_
 
 🎬 **Movies, Series, Brand & 18+ Blur:**
-• /movies — নতুন মুভি এড
+• /movies — নতুন মুভি এড (আনলিমিটেড ক্যাটাগরি + ডুপ্লিকেট চেক)
   কপি: `/movies NAME RRR 2024`
 • /editemovies — মুভি এডিট (কপি: `/editemovies RRR`)
 • /deletedmovies — মুভি ডিলিট লিস্ট
-• /addseries — নতুন ওয়েব সিরিজ এড
+• /addseries — নতুন ওয়েব সিরিজ এড (আনলিমিটেড ক্যাটাগরি + ডুপ্লিকেট চেক)
   কপি: `/addseries Bachelor Point 2026`
 • /editeseries — সিরিজ এডিট (কপি: `/editeseries Bachelor Point`)
 • /deleteseries — সিরিজ ডিলিট লিস্ট
 • /addupcoming — আপকামিং শিডিউল এড (কপি: `/addupcoming Pushpa 3 | আজ রাত ৮টা`)
 • /delupcoming — আপকামিং ডিলিট
-• /setcategory — নতুন ক্যাটাগরি এড (কপি: `/setcategory 18+` অথবা `/setcategory Action`)
+• /setcategory — নতুন ক্যাটাগরি এড (কপি: `/setcategory 18+` অথবা `/setcategory Bangla`)
 • /deletecategory — ক্যাটাগরি ডিলিট
+• /loadtime — ফাইল দেওয়ার আগে লাইভ লোডিং সময় সেট
+  কপি: `/loadtime 15` (অথবা `/loadtime 15 wait` পুরো সময় ওয়েট করতে, বন্ধ করতে `/loadtime 0`)
 • /blar — ১৮+ পোস্টার ট্যাপ করে দেখার পর কত সেকেন্ডে অটো ব্লার হবে
   কপি: `/blar 20s` (বন্ধ করতে `/blar 0`)
 • /brand — সব পোস্টারের নিচে বাম কোনায় ব্র্যান্ড নাম সেট
   কপি: `/brand Flixbix4u` | রিমুভ: `/delbrand`
 • /setlanguage — ভাষা এড (কপি: `/setlanguage Bangla`) | /deletelanguage
 • /setrecgroup — Recommendation গ্রুপ (কপি: `/setrecgroup https://t.me/my_group`) | /delrecgroup
+• /search — মুভি/সিরিজ সার্চ (কপি: `/search Pushpa`)
 • /cancel — চলমান প্রসেস বাতিল"""
 
     part2 = """🛠 **সকল কমান্ড ও ব্যবহারের উদাহরণ (পর্ব ২/২):**
@@ -1407,6 +1523,7 @@ async def cmd_stats(c, m):
             f"👥 Total Users: `{tu}`\n🎬 Total Movies/Series: `{tf}`\n"
             f"💎 Premium Users: `{pu}`\n👤 Regular Users: `{max(0, tu - pu)}`\n"
             f"🗄 MongoDBs: `{len(dbs)}`\n"
+            f"⏳ File Loading: `{conf.get('file_load_sec', 10)}s` (`{'Wait' if conf.get('file_load_wait') else 'Live'}`)\n"
             f"🛡 Strict Ad: `{'ON' if conf.get('strict_ad', True) else 'OFF'}` | 🔞 Blur: `{conf.get('blur_sec', 20)}s`\n"
             f"🏷 Brand: `{conf.get('brand_name') or 'None'}`\n"
             f"🌐 Mini App URL: `{live_url}`"
@@ -1436,6 +1553,31 @@ SIMPLE_CONF = {
     "monetagwait": ("monetag_wait", "int", "/monetagwait 4")
 }
 
+@app.on_message(filters.command(["loadtime", "loadingtime", "fileload"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
+async def cmd_loadtime(c, m):
+    await get_db()
+    parts = m.text.split()[1:]
+    if not parts:
+        conf = await get_config()
+        return await m.reply(
+            f"⏳ **বর্তমান ফাইল লোডিং সময়:** `{conf.get('file_load_sec', 10)}s` (`{'Strict Wait' if conf.get('file_load_wait') else 'Live Parallel'}`)\n\n"
+            f"**পরিবর্তন করার নিয়ম ও উদাহরণ:**\n"
+            f"• `/loadtime 15` — লাইভ লোডিং ১৫ সেকেন্ড দেখাবে\n"
+            f"• `/loadtime 15 wait` — পুরো ১৫ সেকেন্ড লোডিং শেষ হওয়ার পর ফাইল পাঠাবে\n"
+            f"• `/loadtime 0` — লোডিং মেসেজ বন্ধ (ইনস্ট্যান্ট ফাইল)"
+        )
+    num_s = re.sub(r"[^0-9]", "", parts[0])
+    if not num_s:
+        return await m.reply("❌ সঠিক সংখ্যা দিন! উদাহরণ: `/loadtime 15` অথবা `/loadtime 15 wait`")
+    sec = max(0, min(120, int(num_s)))
+    strict_w = len(parts) > 1 and parts[1].lower() in ("wait", "strict", "on")
+    await config_col.update_one({"_id": "settings"}, {"$set": {"file_load_sec": sec, "file_load_wait": strict_w}}, upsert=True)
+    invalidate_home_cache()
+    if sec == 0:
+        return await m.reply("✅ ফাইল লোডিং এনিমেশন `0s` (বন্ধ) করা হয়েছে — ফাইল সরাসরি পাঠানো হবে!")
+    mode_txt = "পুরো সময় লোডিং শেষে ফাইল পাঠাবে (Strict Wait)" if strict_w else "ফাইল পাঠানোর সাথে সাথে লাইভ কাউন্টডাউন দেখাবে"
+    await m.reply(f"✅ **ফাইল লোডিং সময় সেট হয়েছে:** `{sec}s`\n⚙️ মোড: _{mode_txt}_")
+
 @app.on_message(filters.command(list(SIMPLE_CONF.keys()) + ["delrelocktime", "deltex", "refbonous", "refbonousoff", "frotect", "strictad", "regwait", "blar", "blur", "brand", "delbrand"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_simple_config(c, m):
     await get_db(); parts = m.text.split(None, 1); cmd = parts[0].lstrip("/").lower().split("@")[0]; arg = parts[1].strip() if len(parts) > 1 else ""
@@ -1449,7 +1591,7 @@ async def cmd_simple_config(c, m):
         if arg.lower() not in ["on", "off"]: return await m.reply("❌ **সঠিক নিয়ম ও উদাহরণ:**\n`/frotect on` অথবা `/frotect off`")
         await config_col.update_one({"_id": "settings"}, {"$set": {"frotect": arg.lower() == "on"}}); invalidate_home_cache(); return await m.reply(f"✅ Protect Content: `{arg.upper()}`")
     if cmd == "strictad":
-        if arg.lower() not in ["on", "off"]: return await m.reply("❌ **সঠিক নিয়ম ও উদাহরণ:**\n`/strictad on` (আগে ব্যাক করলে কিছুই পাবে না)\n`/strictad off` (বন্ধ করতে)")
+        if arg.lower() not in ["on", "off"]: return await m.reply("❌ **সঠিক নিয়ম ও উদাহরণ:**\n`/strictad on` (আগে ব্যাক করলে কিছু পাবে না)\n`/strictad off` (বন্ধ করতে)")
         is_on = (arg.lower() == "on")
         await config_col.update_one({"_id": "settings"}, {"$set": {"strict_ad": is_on}}, upsert=True); invalidate_home_cache()
         return await m.reply(f"✅ **Strict Ad Verification:** `{'ON 🔒' if is_on else 'OFF 🔓'}`\n_(এখন অ্যাডের সময় শেষ হওয়ার আগে ব্যাক করলে ভিডিও, শর্ট লিংক, টাস্ক বা স্পিন কয়েন পাবে না!)_" if is_on else "✅ Strict Ad OFF করা হয়েছে।")
@@ -1713,6 +1855,19 @@ async def _register_new_user_bg(client, uid, first_name, ref_by, config):
     except:
         pass
 
+async def _set_menu_btn_bg(client, uid, live_url):
+    try:
+        now = time.time()
+        last_u = MENU_SET_CACHE.get(uid)
+        if last_u and last_u[0] == live_url and (now - last_u[1]) < 3600:
+            return
+        if len(MENU_SET_CACHE) > 5000:
+            MENU_SET_CACHE.clear()
+        MENU_SET_CACHE[uid] = (live_url, now)
+        await client.set_chat_menu_button(chat_id=uid, menu_button=MenuButtonWebApp(text="Watch Now 🎬", web_app=WebAppInfo(url=f"{live_url}/?uid={uid}")))
+    except:
+        pass
+
 @app.on_message(filters.command("start", case_sensitive=False) & filters.private & unique_msg)
 async def start_cmd(client, message):
     try:
@@ -1751,20 +1906,23 @@ async def start_cmd(client, message):
 
         if pf:
             base_fid = extract_base_file_id(pf)
-            config, user, must_join_chs, file_res, load_msg = await asyncio.gather(
+            config, user, must_join_chs, file_res = await asyncio.gather(
                 get_config(),
                 users_col.find_one({"_id": uid}, {"pending_file": 1}),
                 get_must_join_channels(),
-                find_file_in_all_dbs(base_fid),
-                send_initial_loading_msg(client, uid)
+                find_file_in_all_dbs(base_fid)
             )
             pre_fd, pre_tdb = file_res
+            load_sec = max(0, int(config.get("file_load_sec", 10) or 0))
+            if load_sec > 0:
+                load_msg = await send_initial_loading_msg(client, uid, total_sec=load_sec)
         else:
             config, user, must_join_chs = await asyncio.gather(
                 get_config(),
                 users_col.find_one({"_id": uid}, {"pending_file": 1}),
                 get_must_join_channels()
             )
+            load_sec = max(0, int(config.get("file_load_sec", 10) or 0))
 
         live_url = get_live_web_url(config)
 
@@ -1775,7 +1933,7 @@ async def start_cmd(client, message):
         async def _chk_ch(ch):
             now_t = time.time()
             ck = (uid, ch["chat_id"])
-            if (now_t - JOINED_USER_CACHE.get(ck, 0)) < 30:
+            if (now_t - JOINED_USER_CACHE.get(ck, 0)) < 60:
                 return None
             try:
                 await client.get_chat_member(ch["chat_id"], uid)
@@ -1807,13 +1965,16 @@ async def start_cmd(client, message):
         if pf_val:
             if user.get("pending_file"):
                 asyncio.create_task(users_col.update_one({"_id": uid}, {"$set": {"pending_file": None}}))
-            if not load_msg:
-                load_msg = await send_initial_loading_msg(client, uid)
+            if not load_msg and load_sec > 0:
+                load_msg = await send_initial_loading_msg(client, uid, total_sec=load_sec)
             done_event = asyncio.Event()
-            countdown_task = asyncio.create_task(_live_loading_countdown(client, uid, load_msg, done_event))
+            countdown_task = asyncio.create_task(_live_loading_countdown(client, uid, load_msg, done_event, total_sec=load_sec)) if (load_msg and load_sec > 0) else None
             delivered = False
             err_msg = "❌ ফাইল পাওয়া যায়নি!"
             try:
+                if bool(config.get("file_load_wait", False)) and countdown_task:
+                    try: await countdown_task
+                    except: pass
                 if pf_val.startswith("mfile_"):
                     _, f_id, q_idx = pf_val.split("_")
                     fd, tdb = (pre_fd, pre_tdb) if (pf == pf_val and pre_fd is not None) else await find_file_in_all_dbs(f_id)
@@ -1850,8 +2011,7 @@ async def start_cmd(client, message):
                 await _finish_loading_msg(client, uid, load_msg, countdown_task, done_event, ok=delivered, err_txt=err_msg)
             return
 
-        try: await client.set_chat_menu_button(chat_id=uid, menu_button=MenuButtonWebApp(text="Watch Now 🎬", web_app=WebAppInfo(url=f"{live_url}/?uid={uid}")))
-        except: pass
+        asyncio.create_task(_set_menu_btn_bg(client, uid, live_url))
 
         full = f"{message.from_user.first_name} {message.from_user.last_name or ''}".strip()
         sn = config.get("site_name", "Moviee Link")
@@ -1888,7 +2048,7 @@ async def check_join_cb(c, q):
         def __init__(self, u): self.from_user = u; self.text = "/start"
         async def reply(self, *a, **k): return await c.send_message(q.from_user.id, *a, **k)
     await start_cmd(c, FakeMsg(q.from_user))
-# ==========================================
+    # ==========================================
 # 6. CATEGORY, LANGUAGE, UPCOMING, ZONE ID, REDEEM, PREMIUM, TG TASK
 # ==========================================
 @app.on_message(filters.command("setcategory", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
@@ -1952,7 +2112,7 @@ async def handle_upc_text(c, m):
 
 @app.on_message((filters.photo | filters.document) & filters.user(ADMIN_ID) & filters.private & is_in_step("upc_photo") & unique_msg)
 async def handle_upc_photo(c, m):
-    msg = await m.reply("⏳ আপকামিং পোস্টার MongoDB-তে সেভ হচ্ছে...")
+    msg = await m.reply("⏳ আপকামিং পোস্টার অপ্টিমাইজ ও সেভ হচ্ছে...")
     try:
         enc, mime, _, err = await extract_image_from_message(c, m)
         if err or not enc:
@@ -2120,11 +2280,19 @@ async def cmd_deletepremium(c, m):
     await get_db(); await users_col.update_one({"_id": int(args[1])}, {"$set": {"premium_until": None}}); await m.reply(f"✅ User `{args[1]}` এর প্রিমিয়াম রিমুভ হয়েছে!")
 
 # ==========================================
-# 7. MOVIES WORKFLOW (MULTI-LANGUAGE + REVIEW & CONFIRM + POSTER IN MONGODB)
+# 7. MOVIES WORKFLOW (UNLIMITED MULTI-CATEGORY + DUPLICATE CHECK + MULTI-LANGUAGE + REVIEW & CONFIRM)
 # ==========================================
+async def show_mv_cat_prompt(mo, st, edit=True):
+    st["step"] = "mv_cat"
+    mk, _ = await get_multi_cat_markup("mvcat_tog", "mvcat_all", "mvcat_clr", "mvcat_done", st.get("categories", []))
+    sel_txt = format_cats_str(st.get("categories", []))
+    txt = f"🎬 **{st['name']} {st.get('year','')}**\n\n১. **Category সিলেক্ট করুন (একাধিক / আনলিমিটেড সিলেক্ট করতে পারবেন):**\n📌 নির্বাচিত: `{sel_txt}`"
+    if edit: await mo.edit_text(txt, reply_markup=mk)
+    else: await mo.reply(txt, reply_markup=mk)
+
 async def show_mv_poster_prompt(mo, st, edit=True):
     st["step"] = "mv_poster"; ps = "💎 Premium" if st.get("is_premium") else "👤 Regular"
-    txt = f"✅ Language: **{st.get('language') or 'None'}**\n\n৩. 🖼 **ল্যান্ডস্কোপ (16:9) পোস্টার ছবি অথবা ছবির লিংক পাঠান**\n_(আপনার MongoDB ও সাইট URL-এ হোস্ট হবে)_\n🔰 টাইপ: **{ps}**"
+    txt = f"✅ Language: **{st.get('language') or 'None'}**\n\n৩. 🖼 **ল্যান্ডস্কোপ (16:9) পোস্টার ছবি অথবা ছবির লিংক পাঠান**\n_(আপনার MongoDB ও সাইট URL-এ দ্রুত কম্প্রেস হয়ে হোস্ট হবে)_\n🔰 টাইপ: **{ps}**"
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("💎 Toggle Premium/Regular", callback_data="mvprem_toggle")], [InlineKeyboardButton("⬅️ Back to Language", callback_data="mvback_lang")]])
     if edit: await mo.edit_text(txt, reply_markup=kb)
     else: await mo.reply(txt, reply_markup=kb)
@@ -2140,18 +2308,50 @@ async def show_mv_qual_prompt(mo, st, edit=True, prefix_msg="৪. এবার �
     if edit: await mo.edit_text(txt, reply_markup=mk)
     else: await mo.reply(txt, reply_markup=mk)
 
+async def start_movie_flow_with_dup_check(m, uid, name, year):
+    dups = await find_duplicate_files(name, year, is_series=False)
+    st = {
+        "step": "mv_cat", "name": name, "year": year,
+        "categories": [], "category": "All", "qualities": [],
+        "is_premium": False, "thumb_url": None, "poster_b64": None,
+        "poster_mime": "image/jpeg", "tg_thumb_id": None, "current_lang": "",
+        "is_series": False
+    }
+    if dups:
+        st["step"] = "dup_confirm"
+        admin_steps[uid] = st
+        lines = "\n".join([f"• **{d.get('title')}** [`{d['_id']}`]" for d in dups[:5]])
+        btns = [[InlineKeyboardButton(f"✏️ Edit Existing: {d.get('title','')[:22]}", callback_data=f"edmvpick_{d['_id']}")] for d in dups[:3]]
+        btns.append([InlineKeyboardButton("➕ তবুও নতুন হিসেবে এড করুন", callback_data="dup_proceed_mv")])
+        btns.append([InlineKeyboardButton("❌ বাতিল করুন", callback_data="cmdrun_cancel")])
+        return await m.reply(
+            f"⚠️ **সতর্কতা: এই নামের মুভি আগে থেকেই সাইটে রয়েছে!**\n\n{lines}\n\n"
+            f"আপনি কি আগের মুভিটি এডিট করতে চান, নাকি নতুন হিসেবে এড করবেন?",
+            reply_markup=InlineKeyboardMarkup(btns)
+        )
+    admin_steps[uid] = st
+    await show_mv_cat_prompt(m, st, edit=False)
+
+@app.on_callback_query(filters.regex(r"^dup_proceed_(mv|sr)$") & filters.user(ADMIN_ID) & unique_cb)
+async def dup_proceed_cb(c, q):
+    st = admin_steps.get(q.from_user.id)
+    if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    kind = q.data.rsplit("_", 1)[1]
+    if kind == "mv":
+        await show_mv_cat_prompt(q.message, st, edit=True)
+    else:
+        await show_sr_cat_prompt(q.message, st, edit=True)
+
 @app.on_message(filters.command("movies", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_movies(c, m):
     name, year = parse_name_year(m.text, "/movies")
     if not name: admin_steps[m.from_user.id] = {"step": "mv_name_year"}; return await m.reply("🎬 **মুভির নাম ও সাল দিন:**\nউদাহরণ: `RRR 2024`")
-    admin_steps[m.from_user.id] = {"step": "mv_cat", "name": name, "year": year, "qualities": [], "is_premium": False, "thumb_url": None, "poster_b64": None, "poster_mime": "image/jpeg", "tg_thumb_id": None, "current_lang": ""}
-    mk, _ = await get_cat_markup("mvcat", "mvcat_skip"); await m.reply(f"🎬 **{name} {year}**\n\n১. **Category** সিলেক্ট করুন:", reply_markup=mk)
+    await start_movie_flow_with_dup_check(m, m.from_user.id, name, year)
 
 @app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("mv_name_year") & ~filters.regex(r"^/") & unique_msg)
 async def handle_mv_name_year(c, m):
     name, year = parse_name_year(m.text, "")
-    admin_steps[m.from_user.id] = {"step": "mv_cat", "name": name, "year": year, "qualities": [], "is_premium": False, "thumb_url": None, "poster_b64": None, "poster_mime": "image/jpeg", "tg_thumb_id": None, "current_lang": ""}
-    mk, _ = await get_cat_markup("mvcat", "mvcat_skip"); await m.reply(f"🎬 **{name} {year}**\n\n১. **Category** সিলেক্ট করুন:", reply_markup=mk)
+    await start_movie_flow_with_dup_check(m, m.from_user.id, name, year)
 
 @app.on_callback_query(filters.regex(r"^mvback_") & filters.user(ADMIN_ID) & unique_cb)
 async def mvback_cb(c, q):
@@ -2159,11 +2359,10 @@ async def mvback_cb(c, q):
     if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
     target = q.data.split("_", 1)[1]
     if target == "cat":
-        st["step"] = "mv_cat"; mk, _ = await get_cat_markup("mvcat", "mvcat_skip")
-        return await q.message.edit_text(f"🎬 **{st['name']} {st.get('year','')}**\n\n১. **Category** সিলেক্ট করুন:", reply_markup=mk)
+        return await show_mv_cat_prompt(q.message, st, edit=True)
     elif target == "lang":
         st["step"] = "mv_lang"; lm, _ = await get_lang_markup("mvlang", "mvlang_skip", "mvback_cat")
-        return await q.message.edit_text(f"✅ Category: **{st.get('category','All')}**\n\n২. **Language** সিলেক্ট করুন:", reply_markup=lm)
+        return await q.message.edit_text(f"✅ Categories: **{format_cats_str(st.get('categories', []))}**\n\n২. **Language** সিলেক্ট করুন:", reply_markup=lm)
     elif target == "poster":
         return await show_mv_poster_prompt(q.message, st, edit=True)
     elif target == "qual":
@@ -2173,11 +2372,32 @@ async def mvback_cb(c, q):
 async def mvcat_cb(c, q):
     st = admin_steps.get(q.from_user.id)
     if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
-    val = q.data.split("_")[1]
-    if val == "skip": st["category"] = "All"
-    else: cats = await get_categories_list(); st["category"] = cats[int(val)] if int(val) < len(cats) else "All"
-    st["step"] = "mv_lang"; lm, _ = await get_lang_markup("mvlang", "mvlang_skip", "mvback_cat")
-    await q.message.edit_text(f"✅ Category: **{st['category']}**\n\n২. **Language** সিলেক্ট করুন:", reply_markup=lm)
+    cats = await get_categories_list()
+    sel = list(st.get("categories", []))
+    if q.data.startswith("mvcat_tog_"):
+        idx = int(q.data.rsplit("_", 1)[1])
+        if 0 <= idx < len(cats):
+            cn = cats[idx]
+            if cn in sel: sel.remove(cn)
+            else: sel.append(cn)
+        st["categories"] = sel
+        st["category"] = format_cats_str(sel)
+        await q.answer(f"নির্বাচিত: {len(sel)}টি")
+        return await show_mv_cat_prompt(q.message, st, edit=True)
+    elif q.data == "mvcat_all":
+        st["categories"] = list(cats)
+        st["category"] = format_cats_str(cats)
+        await q.answer(f"✅ সব ({len(cats)}টি) সিলেক্ট হয়েছে!")
+        return await show_mv_cat_prompt(q.message, st, edit=True)
+    elif q.data == "mvcat_clr":
+        st["categories"] = []
+        st["category"] = "All"
+        await q.answer("🗑 ক্লিয়ার করা হয়েছে!")
+        return await show_mv_cat_prompt(q.message, st, edit=True)
+    elif q.data in ("mvcat_done", "mvcat_skip"):
+        st["category"] = format_cats_str(sel)
+        st["step"] = "mv_lang"; lm, _ = await get_lang_markup("mvlang", "mvlang_skip", "mvback_cat")
+        return await q.message.edit_text(f"✅ Categories: **{st['category']}**\n\n২. **Language** সিলেক্ট করুন:", reply_markup=lm)
 
 @app.on_callback_query(filters.regex(r"^mvlang_") & filters.user(ADMIN_ID) & unique_cb)
 async def mvlang_cb(c, q):
@@ -2210,7 +2430,7 @@ async def mvprem_toggle_cb(c, q):
 
 @app.on_message((filters.photo | filters.document) & filters.user(ADMIN_ID) & filters.private & is_in_step("mv_poster") & unique_msg)
 async def handle_mv_poster(c, m):
-    msg = await m.reply("⏳ ল্যান্ডস্কোপ পোস্টার নেওয়া হচ্ছে...")
+    msg = await m.reply("⏳ ল্যান্ডস্কোপ পোস্টার অপ্টিমাইজ করা হচ্ছে...")
     try:
         enc, mime, tg_fid, err = await extract_image_from_message(c, m)
         if err or not enc:
@@ -2235,8 +2455,9 @@ async def handle_mv_poster_url(c, m):
             r = await asyncio.to_thread(requests.get, url, timeout=10)
             ct = r.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
             if r.status_code == 200 and r.content and len(r.content) <= 10 * 1024 * 1024 and ct.startswith("image/"):
-                st["poster_b64"] = base64.b64encode(r.content).decode("utf-8")
-                st["poster_mime"] = "image/jpeg" if ct == "image/jpg" else ct
+                raw_c, mime_c = await asyncio.to_thread(_compress_cover_bytes_sync, r.content, "image/jpeg" if ct == "image/jpg" else ct)
+                st["poster_b64"] = base64.b64encode(raw_c).decode("utf-8")
+                st["poster_mime"] = mime_c
             else:
                 st["thumb_url"] = url
         except:
@@ -2272,10 +2493,11 @@ async def render_mv_review(mo, st, edit=True):
     ft = f"{st['name']} ({st['year']})" if st.get("year") else st["name"]
     qs = st.get("qualities", [])
     q_lines = "\n".join([f"  `{i+1}.` 🎬 **{x['name']}** — 🌐 `{x.get('lang') or 'Default'}`" for i, x in enumerate(qs)]) or "  ⚠️ কোনো ফাইল নেই!"
+    cats_disp = format_cats_str(st.get("categories", []))
     txt = (
         f"👁 **Review & Confirm Movie (সাইটে এখনো সেভ হয়নি):**\n\n"
         f"🎬 Title: **{ft}**\n"
-        f"📂 Category: `{st.get('category','All')}` | 🌐 Default Lang: `{st.get('language') or 'None'}`\n"
+        f"📂 Categories: `{cats_disp}` | 🌐 Default Lang: `{st.get('language') or 'None'}`\n"
         f"🔰 Type: `{'💎 VIP' if st.get('is_premium') else '👤 Regular'}` | 🖼 Poster: `{'Ready' if (st.get('poster_b64') or st.get('thumb_url')) else 'None'}`\n\n"
         f"🎞 **Staged Qualities ({len(qs)}):**\n{q_lines}\n\n"
         f"👇 ভুল থাকলে নিচে ক্লিক করে ডিলিট করুন অথবা **Confirm** চাপুন:"
@@ -2309,12 +2531,7 @@ async def finalize_save_movie(c, uid, msg_obj):
     try:
         await msg_obj.edit_text("⏳ MongoDB-তে মুভি ও পোস্টার সেভ হচ্ছে...")
         short_id = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
-        dbs = await get_extra_dbs_async(); target_db, min_sz = dbs[0], float('inf')
-        for d in dbs:
-            try:
-                s = await d.command("dbstats")
-                if s["dataSize"] < min_sz: min_sz = s["dataSize"]; target_db = d
-            except: pass
+        target_db = await pick_least_used_db_async()
         conf = await get_config(); live_url = get_live_web_url(conf)
         thumb_url = ""
         if st.get("poster_b64"):
@@ -2322,9 +2539,20 @@ async def finalize_save_movie(c, uid, msg_obj):
         elif st.get("thumb_url"):
             thumb_url = st["thumb_url"]
         ft = f"{st['name']} ({st['year']})" if st.get("year") else st["name"]
-        nm = {"_id": short_id, "type": "movie", "title": ft, "name": st["name"], "year": st.get("year", ""), "category": st.get("category", "All"), "language": st.get("language", ""), "is_premium": st.get("is_premium", False), "file_id": st["qualities"][0]["file_id"] if st.get("qualities") else None, "qualities": st.get("qualities", []), "thumb_url": thumb_url, "tg_thumb_id": st.get("tg_thumb_id"), "pinned": False, "ratings": [], "created_at": datetime.utcnow().isoformat() + "Z", "views": 0, "likes": [], "comments": []}
-        await target_db["files"].insert_one(nm); invalidate_home_cache(); await notify_new_post(c, nm, conf)
-        await msg_obj.edit_text(f"✅ **মুভি ও পোস্টার MongoDB-তে সেভ হয়েছে!**\n🎬 **{ft}** | 🆔 `{short_id}`\n🖼 Poster URL: `{thumb_url or 'None'}`")
+        cats_list = [x for x in st.get("categories", []) if x and x != "All"]
+        cat_str = ", ".join(cats_list) if cats_list else st.get("category", "All")
+        nm = {
+            "_id": short_id, "type": "movie", "title": ft, "name": st["name"], "year": st.get("year", ""),
+            "category": cat_str, "categories": cats_list or ([cat_str] if cat_str != "All" else ["All"]),
+            "language": st.get("language", ""), "is_premium": st.get("is_premium", False),
+            "file_id": st["qualities"][0]["file_id"] if st.get("qualities") else None,
+            "qualities": st.get("qualities", []), "thumb_url": thumb_url, "tg_thumb_id": st.get("tg_thumb_id"),
+            "pinned": False, "ratings": [], "created_at": datetime.utcnow().isoformat() + "Z",
+            "views": 0, "likes": [], "comments": []
+        }
+        await target_db["files"].insert_one(nm); invalidate_home_cache()
+        asyncio.create_task(notify_new_post(c, nm, conf))
+        await msg_obj.edit_text(f"✅ **মুভি ও পোস্টার MongoDB-তে সেভ হয়েছে!**\n🎬 **{ft}** | 🆔 `{short_id}`\n📂 Categories: `{cat_str}`\n🖼 Poster URL: `{thumb_url or 'None'}`")
     except Exception as e:
         traceback.print_exc()
         await msg_obj.edit_text(f"❌ সেভ করতে সমস্যা হয়েছে: `{e}`")
@@ -2334,7 +2562,7 @@ async def mvsave_final_cb(c, q): await finalize_save_movie(c, q.from_user.id, q.
 
 async def search_files_list(is_series, raw_query):
     qflt = {"type": "series"} if is_series else {"type": {"$ne": "series"}}
-    all_docs = await get_all_files_across_dbs(qflt)
+    all_docs = await get_all_files_across_dbs(qflt, {"branded_covers": 0, "non_video_fids": 0})
     raw = (raw_query or "").strip()
     if not raw:
         return all_docs
@@ -2345,7 +2573,7 @@ async def search_files_list(is_series, raw_query):
         title = str(d.get("title", "")).lower()
         dname = str(d.get("name", "")).lower()
         dyear = str(d.get("year", "")).lower()
-        dcat = str(d.get("category", "")).lower()
+        dcat = ", ".join(get_doc_categories(d)).lower()
         did = str(d.get("_id", "")).lower()
         if (nq in title or nq in dname or nq == did or nq in dcat) and (not year or year.lower() in title or year.lower() == dyear):
             res.append(d)
@@ -2416,7 +2644,7 @@ async def cmd_deleted_movies(c, m):
 
 async def send_del_page(mq, qflt, pfx, page=0, edit=True, query=""):
     is_series = (pfx == "delsr")
-    docs = await search_files_list(is_series, query) if query else await get_all_files_across_dbs(qflt)
+    docs = await search_files_list(is_series, query) if query else await get_all_files_across_dbs(qflt, {"_id": 1, "title": 1})
     srch_cb = "delsrsrch" if is_series else "delmvsrch"
     if not docs:
         txt = f"❌ `{query}` নামে কোনো আইটেম পাওয়া যায়নি!" if query else "❌ কোনো আইটেম নেই!"
@@ -2509,14 +2737,22 @@ async def show_edit_movie_panel(mq, f_id, edit=True):
     doc, _ = await find_file_in_all_dbs(f_id, use_cache=False)
     if doc is None: txt = "❌ পাওয়া যায়নি!"; return await (mq.message.edit_text(txt) if edit else mq.reply(txt))
     qs = doc.get("qualities", []); q_str = ", ".join([f"{x['name']}({x.get('lang') or 'Def'})" for x in qs]) if qs else ("Single File" if doc.get("file_id") else "None")
-    txt = f"✏️ **Edit Movie:** `{doc['title']}`\n🆔 `{f_id}` | 📂 `{doc.get('category','All')}` | 🌐 `{doc.get('language','None')}`\n📌 Pin: `{'Yes' if doc.get('pinned') else 'No'}` | 💎 VIP: `{'Yes' if doc.get('is_premium') else 'No'}`\n🎞 Qualities: `{q_str}`"
+    cats_disp = ", ".join(get_doc_categories(doc))
+    txt = f"✏️ **Edit Movie:** `{doc['title']}`\n🆔 `{f_id}` | 📂 `{cats_disp}` | 🌐 `{doc.get('language','None')}`\n📌 Pin: `{'Yes' if doc.get('pinned') else 'No'}` | 💎 VIP: `{'Yes' if doc.get('is_premium') else 'No'}`\n🎞 Qualities: `{q_str}`"
     btns = [[InlineKeyboardButton("✏️ Name/Year", callback_data=f"edmv_name_{f_id}"), InlineKeyboardButton("🖼 Poster", callback_data=f"edmv_poster_{f_id}")],
-            [InlineKeyboardButton("📂 Category", callback_data=f"edmv_cat_{f_id}"), InlineKeyboardButton("🌐 Language", callback_data=f"edmv_lang_{f_id}")],
+            [InlineKeyboardButton("📂 Categories", callback_data=f"edmv_cat_{f_id}"), InlineKeyboardButton("🌐 Language", callback_data=f"edmv_lang_{f_id}")],
             [InlineKeyboardButton("➕ Add Quality", callback_data=f"edmv_addq_{f_id}"), InlineKeyboardButton("🗑 Delete Quality", callback_data=f"edmv_delq_{f_id}")],
             [InlineKeyboardButton("📌 Pin", callback_data=f"edmv_pin_{f_id}"), InlineKeyboardButton("💎 Premium", callback_data=f"edmv_prem_{f_id}")],
             [InlineKeyboardButton("🗑 Delete Movie", callback_data=f"edmv_del_{f_id}")]]
     if edit: await mq.message.edit_text(txt, reply_markup=InlineKeyboardMarkup(btns))
     else: await mq.reply(txt, reply_markup=InlineKeyboardMarkup(btns))
+
+async def show_edmv_cat_screen(mo, uid, f_id):
+    st = admin_steps.get(uid)
+    if not st: return
+    sel = st.get("categories", [])
+    mk, _ = await get_multi_cat_markup(f"edmvcat_tog_{f_id}", f"edmvcat_all_{f_id}", f"edmvcat_clr_{f_id}", f"edmvcat_save_{f_id}", sel, back_cb=f"edmvpick_{f_id}", done_label="💾 Save Categories")
+    await mo.edit_text(f"📂 **Categories সিলেক্ট করুন (একাধিক / আনলিমিটেড):**\n📌 নির্বাচিত: `{format_cats_str(sel)}`", reply_markup=mk)
 
 async def show_edmv_addq_screen(mq, uid, f_id, edit=True, prefix="➕ ভাষা ও Quality সিলেক্ট করুন:"):
     st = admin_steps.get(uid)
@@ -2531,6 +2767,7 @@ async def show_edmv_addq_screen(mq, uid, f_id, edit=True, prefix="➕ ভাষ�
     txt = f"{prefix}\n\n🌐 নির্বাচিত ভাষা: **{cur_l or 'Default'}**\n📦 Pending (সাইটে এড হয়নি): `{p_str}`"
     if edit: await mq.edit_text(txt, reply_markup=mk)
     else: await mq.reply(txt, reply_markup=mk)
+
 @app.on_callback_query(filters.regex(r"^edmv_") & filters.user(ADMIN_ID) & unique_cb)
 async def edmv_cb(c, q):
     _, act, f_id = q.data.split("_", 2); doc, tdb = await find_file_in_all_dbs(f_id, use_cache=False)
@@ -2549,8 +2786,9 @@ async def edmv_cb(c, q):
     elif act == "cat":
         cats = await get_categories_list()
         if not cats: return await q.answer("❌ আগে /setcategory দিয়ে ক্যাটাগরি অ্যাড করুন!", show_alert=True)
-        btns = [[InlineKeyboardButton(f"📂 {cn}", callback_data=f"edmvcat_{f_id}_{i}")] for i, cn in enumerate(cats)] + [[InlineKeyboardButton("⬅️ Back", callback_data=f"edmvpick_{f_id}")]]
-        return await q.message.edit_text("📂 Category সিলেক্ট করুন:", reply_markup=InlineKeyboardMarkup(btns))
+        cur_cats = [x for x in get_doc_categories(doc) if x != "All"]
+        admin_steps[q.from_user.id] = {"step": "edmv_cat_pick", "f_id": f_id, "categories": cur_cats}
+        return await show_edmv_cat_screen(q.message, q.from_user.id, f_id)
     elif act == "lang":
         ls = await get_languages_list()
         if not ls: return await q.answer("❌ আগে /setlanguage দিয়ে ভাষা অ্যাড করুন!", show_alert=True)
@@ -2579,10 +2817,38 @@ async def edmvqlang_cb(c, q):
 
 @app.on_callback_query(filters.regex(r"^edmvcat_") & filters.user(ADMIN_ID) & unique_cb)
 async def edmvcat_cb(c, q):
-    _, rest = q.data.split("_", 1); f_id, idx = rest.rsplit("_", 1)
-    cats = await get_categories_list(); doc, tdb = await find_file_in_all_dbs(f_id, use_cache=False)
-    if doc is not None and tdb is not None: await tdb["files"].update_one({"_id": doc["_id"]}, {"$set": {"category": cats[int(idx)]}}); invalidate_home_cache()
-    await show_edit_movie_panel(q, f_id, edit=True)
+    st = admin_steps.get(q.from_user.id)
+    if not st or "f_id" not in st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    f_id = st["f_id"]
+    cats = await get_categories_list()
+    sel = list(st.get("categories", []))
+    if q.data.startswith("edmvcat_tog_"):
+        idx = int(q.data.rsplit("_", 1)[1])
+        if 0 <= idx < len(cats):
+            cn = cats[idx]
+            if cn in sel: sel.remove(cn)
+            else: sel.append(cn)
+        st["categories"] = sel
+        await q.answer(f"নির্বাচিত: {len(sel)}টি")
+        return await show_edmv_cat_screen(q.message, q.from_user.id, f_id)
+    elif q.data.startswith("edmvcat_all_"):
+        st["categories"] = list(cats)
+        await q.answer(f"✅ সব ({len(cats)}টি) সিলেক্ট হয়েছে!")
+        return await show_edmv_cat_screen(q.message, q.from_user.id, f_id)
+    elif q.data.startswith("edmvcat_clr_"):
+        st["categories"] = []
+        await q.answer("🗑 ক্লিয়ার করা হয়েছে!")
+        return await show_edmv_cat_screen(q.message, q.from_user.id, f_id)
+    elif q.data.startswith("edmvcat_save_"):
+        admin_steps.pop(q.from_user.id, None)
+        doc, tdb = await find_file_in_all_dbs(f_id, use_cache=False)
+        if doc is not None and tdb is not None:
+            cats_list = [x for x in sel if x and x != "All"]
+            cat_str = ", ".join(cats_list) if cats_list else "All"
+            await tdb["files"].update_one({"_id": doc["_id"]}, {"$set": {"category": cat_str, "categories": cats_list or ["All"]}})
+            invalidate_home_cache()
+            await q.answer("✅ Categories সেভ হয়েছে!")
+        return await show_edit_movie_panel(q, f_id, edit=True)
 
 @app.on_callback_query(filters.regex(r"^edmvlang_") & filters.user(ADMIN_ID) & unique_cb)
 async def edmvlang_cb(c, q):
@@ -2694,7 +2960,7 @@ async def handle_edmv_name(c, m):
 async def handle_edmv_poster(c, m):
     st = admin_steps.get(m.from_user.id)
     if not st or "f_id" not in st: return
-    f_id = st["f_id"]; msg = await m.reply("⏳ MongoDB-তে পোস্টার আপডেট হচ্ছে...")
+    f_id = st["f_id"]; msg = await m.reply("⏳ পোস্টার অপ্টিমাইজ ও MongoDB-তে আপডেট হচ্ছে...")
     try:
         enc, mime, tg_fid, err = await extract_image_from_message(c, m)
         if err or not enc:
@@ -2730,45 +2996,97 @@ async def handle_edmv_poster_url(c, m):
             r = await asyncio.to_thread(requests.get, url, timeout=10)
             ct = r.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
             if r.status_code == 200 and r.content and len(r.content) <= 10 * 1024 * 1024 and ct.startswith("image/"):
-                purl = await save_poster_to_mongo(tdb, f_id, base64.b64encode(r.content).decode("utf-8"), "image/jpeg" if ct == "image/jpg" else ct, live_url)
+                raw_c, mime_c = await asyncio.to_thread(_compress_cover_bytes_sync, r.content, "image/jpeg" if ct == "image/jpg" else ct)
+                purl = await save_poster_to_mongo(tdb, f_id, base64.b64encode(raw_c).decode("utf-8"), mime_c, live_url)
         except: pass
         await tdb["files"].update_one({"_id": doc["_id"]}, {"$set": {"thumb_url": purl, "tg_thumb_id": None, "branded_covers": {}}})
         invalidate_home_cache()
         await msg.delete(); await show_edit_movie_panel(m, f_id, edit=False)
     except Exception as e:
         await msg.edit_text(f"❌ এরর: `{e}`")
+        # ==========================================
+# 8. SERIES WORKFLOW (UNLIMITED MULTI-CATEGORY + DUPLICATE CHECK + NEXT EPISODE + MULTI-LANGUAGE + REVIEW & CONFIRM)
 # ==========================================
-# 8. SERIES WORKFLOW (NEXT EPISODE + MULTI-LANGUAGE + REVIEW & CONFIRM)
-# ==========================================
+async def show_sr_cat_prompt(mo, st, edit=True):
+    st["step"] = "sr_cat"
+    mk, _ = await get_multi_cat_markup("srcat_tog", "srcat_all", "srcat_clr", "srcat_done", st.get("categories", []))
+    sel_txt = format_cats_str(st.get("categories", []))
+    txt = f"📺 **{st['name']} {st.get('year','')}**\n\n১. **Category সিলেক্ট করুন (একাধিক / আনলিমিটেড সিলেক্ট করতে পারবেন):**\n📌 নির্বাচিত: `{sel_txt}`"
+    if edit: await mo.edit_text(txt, reply_markup=mk)
+    else: await mo.reply(txt, reply_markup=mk)
+
 async def show_sr_poster_prompt(mo, st, edit=True):
     st["step"] = "sr_poster"; ps = "💎 Premium" if st.get("is_premium") else "👤 Regular"
-    txt = f"✅ Language: **{st.get('language') or 'None'}**\n\n৩. 🖼 **ল্যান্ডস্কোপ (16:9) পোস্টার ছবি অথবা ছবির লিংক পাঠান**\n_(আপনার MongoDB ও সাইট URL-এ হোস্ট হবে)_\n🔰 টাইপ: **{ps}**"
+    txt = f"✅ Language: **{st.get('language') or 'None'}**\n\n৩. 🖼 **ল্যান্ডস্কোপ (16:9) পোস্টার ছবি অথবা ছবির লিংক পাঠান**\n_(আপনার MongoDB ও সাইট URL-এ দ্রুত কম্প্রেস হয়ে হোস্ট হবে)_\n🔰 টাইপ: **{ps}**"
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("💎 Toggle Premium/Regular", callback_data="srprem_toggle")], [InlineKeyboardButton("⬅️ Back to Language", callback_data="srback_lang")]])
     if edit: await mo.edit_text(txt, reply_markup=kb)
     else: await mo.reply(txt, reply_markup=kb)
+
+async def start_series_flow_with_dup_check(m, uid, name, year):
+    dups = await find_duplicate_files(name, year, is_series=True)
+    st = {
+        "step": "sr_cat", "name": name, "year": year,
+        "categories": [], "category": "All", "seasons": [],
+        "is_premium": False, "thumb_url": None, "poster_b64": None,
+        "poster_mime": "image/jpeg", "tg_thumb_id": None, "current_lang": "",
+        "is_series": True
+    }
+    if dups:
+        st["step"] = "dup_confirm"
+        admin_steps[uid] = st
+        lines = "\n".join([f"• **{d.get('title')}** [`{d['_id']}`]" for d in dups[:5]])
+        btns = [[InlineKeyboardButton(f"✏️ Edit Existing: {d.get('title','')[:22]}", callback_data=f"edsrpick_{d['_id']}")] for d in dups[:3]]
+        btns.append([InlineKeyboardButton("➕ তবুও নতুন হিসেবে এড করুন", callback_data="dup_proceed_sr")])
+        btns.append([InlineKeyboardButton("❌ বাতিল করুন", callback_data="cmdrun_cancel")])
+        return await m.reply(
+            f"⚠️ **সতর্কতা: এই নামের ওয়েব সিরিজ আগে থেকেই সাইটে রয়েছে!**\n\n{lines}\n\n"
+            f"আপনি কি আগের সিরিজটি এডিট (নতুন এপিসোড/সিজন এড) করতে চান, নাকি নতুন হিসেবে এড করবেন?",
+            reply_markup=InlineKeyboardMarkup(btns)
+        )
+    admin_steps[uid] = st
+    await show_sr_cat_prompt(m, st, edit=False)
 
 @app.on_message(filters.command("addseries", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_addseries(c, m):
     name, year = parse_name_year(m.text, "/addseries")
     if not name: admin_steps[m.from_user.id] = {"step": "sr_name_year"}; return await m.reply("📺 **সিরিজের নাম ও সাল দিন:**\nউদাহরণ: `Bachelor Point 2026`")
-    admin_steps[m.from_user.id] = {"step": "sr_cat", "name": name, "year": year, "seasons": [], "is_premium": False, "thumb_url": None, "poster_b64": None, "poster_mime": "image/jpeg", "tg_thumb_id": None, "current_lang": ""}
-    mk, _ = await get_cat_markup("srcat", "srcat_skip"); await m.reply(f"📺 **{name} {year}**\n\n১. **Category** সিলেক্ট করুন:", reply_markup=mk)
+    await start_series_flow_with_dup_check(m, m.from_user.id, name, year)
 
 @app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("sr_name_year") & ~filters.regex(r"^/") & unique_msg)
 async def handle_sr_name_year(c, m):
     name, year = parse_name_year(m.text, "")
-    admin_steps[m.from_user.id] = {"step": "sr_cat", "name": name, "year": year, "seasons": [], "is_premium": False, "thumb_url": None, "poster_b64": None, "poster_mime": "image/jpeg", "tg_thumb_id": None, "current_lang": ""}
-    mk, _ = await get_cat_markup("srcat", "srcat_skip"); await m.reply(f"📺 **{name} {year}**\n\n১. **Category** সিলেক্ট করুন:", reply_markup=mk)
+    await start_series_flow_with_dup_check(m, m.from_user.id, name, year)
 
 @app.on_callback_query(filters.regex(r"^srcat_") & filters.user(ADMIN_ID) & unique_cb)
 async def srcat_cb(c, q):
     st = admin_steps.get(q.from_user.id)
     if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
-    val = q.data.split("_")[1]
-    if val == "skip": st["category"] = "All"
-    else: cats = await get_categories_list(); st["category"] = cats[int(val)] if int(val) < len(cats) else "All"
-    st["step"] = "sr_lang"; lm, _ = await get_lang_markup("srlang", "srlang_skip", "srback_cat")
-    await q.message.edit_text(f"✅ Category: **{st['category']}**\n\n২. **Language** সিলেক্ট করুন:", reply_markup=lm)
+    cats = await get_categories_list()
+    sel = list(st.get("categories", []))
+    if q.data.startswith("srcat_tog_"):
+        idx = int(q.data.rsplit("_", 1)[1])
+        if 0 <= idx < len(cats):
+            cn = cats[idx]
+            if cn in sel: sel.remove(cn)
+            else: sel.append(cn)
+        st["categories"] = sel
+        st["category"] = format_cats_str(sel)
+        await q.answer(f"নির্বাচিত: {len(sel)}টি")
+        return await show_sr_cat_prompt(q.message, st, edit=True)
+    elif q.data == "srcat_all":
+        st["categories"] = list(cats)
+        st["category"] = format_cats_str(cats)
+        await q.answer(f"✅ সব ({len(cats)}টি) সিলেক্ট হয়েছে!")
+        return await show_sr_cat_prompt(q.message, st, edit=True)
+    elif q.data == "srcat_clr":
+        st["categories"] = []
+        st["category"] = "All"
+        await q.answer("🗑 ক্লিয়ার করা হয়েছে!")
+        return await show_sr_cat_prompt(q.message, st, edit=True)
+    elif q.data in ("srcat_done", "srcat_skip"):
+        st["category"] = format_cats_str(sel)
+        st["step"] = "sr_lang"; lm, _ = await get_lang_markup("srlang", "srlang_skip", "srback_cat")
+        return await q.message.edit_text(f"✅ Categories: **{st['category']}**\n\n২. **Language** সিলেক্ট করুন:", reply_markup=lm)
 
 @app.on_callback_query(filters.regex(r"^srlang_") & filters.user(ADMIN_ID) & unique_cb)
 async def srlang_cb(c, q):
@@ -2789,7 +3107,7 @@ async def srprem_toggle_cb(c, q):
 
 @app.on_message((filters.photo | filters.document) & filters.user(ADMIN_ID) & filters.private & is_in_step("sr_poster") & unique_msg)
 async def handle_sr_poster(c, m):
-    msg = await m.reply("⏳ ল্যান্ডস্কোপ পোস্টার নেওয়া হচ্ছে...")
+    msg = await m.reply("⏳ ল্যান্ডস্কোপ পোস্টার অপ্টিমাইজ করা হচ্ছে...")
     try:
         enc, mime, tg_fid, err = await extract_image_from_message(c, m)
         if err or not enc:
@@ -2814,8 +3132,9 @@ async def handle_sr_poster_url(c, m):
             r = await asyncio.to_thread(requests.get, url, timeout=10)
             ct = r.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
             if r.status_code == 200 and r.content and len(r.content) <= 10 * 1024 * 1024 and ct.startswith("image/"):
-                st["poster_b64"] = base64.b64encode(r.content).decode("utf-8")
-                st["poster_mime"] = "image/jpeg" if ct == "image/jpg" else ct
+                raw_c, mime_c = await asyncio.to_thread(_compress_cover_bytes_sync, r.content, "image/jpeg" if ct == "image/jpg" else ct)
+                st["poster_b64"] = base64.b64encode(raw_c).decode("utf-8")
+                st["poster_mime"] = mime_c
             else:
                 st["thumb_url"] = url
         except:
@@ -2892,11 +3211,10 @@ async def srback_cb(c, q):
     if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
     target = q.data.split("_", 1)[1]
     if target == "cat":
-        st["step"] = "sr_cat"; mk, _ = await get_cat_markup("srcat", "srcat_skip")
-        return await q.message.edit_text(f"📺 **{st['name']} {st.get('year','')}**\n\n১. **Category** সিলেক্ট করুন:", reply_markup=mk)
+        return await show_sr_cat_prompt(q.message, st, edit=True)
     elif target == "lang":
         st["step"] = "sr_lang"; lm, _ = await get_lang_markup("srlang", "srlang_skip", "srback_cat")
-        return await q.message.edit_text(f"✅ Category: **{st.get('category','All')}**\n\n২. **Language** সিলেক্ট করুন:", reply_markup=lm)
+        return await q.message.edit_text(f"✅ Categories: **{format_cats_str(st.get('categories', []))}**\n\n২. **Language** সিলেক্ট করুন:", reply_markup=lm)
     elif target == "poster":
         return await show_sr_poster_prompt(q.message, st, edit=True)
     elif target == "season":
@@ -2969,10 +3287,11 @@ async def render_sr_review(mo, st, edit=True):
     body = "\n".join(lines[:35]) if lines else "⚠️ কোনো ফাইল যুক্ত করা হয়নি!"
     if len(lines) > 35:
         body += f"\n... এবং আরও {len(lines)-35}টি ফাইল"
+    cats_disp = format_cats_str(st.get("categories", []))
     txt = (
         f"👁 **Review & Confirm Series (সাইটে এখনো সেভ হয়নি):**\n\n"
         f"📺 Title: **{ft}**\n"
-        f"📂 Category: `{st.get('category','All')}` | 🌐 Default Lang: `{st.get('language') or 'None'}`\n"
+        f"📂 Categories: `{cats_disp}` | 🌐 Default Lang: `{st.get('language') or 'None'}`\n"
         f"🔰 Type: `{'💎 VIP' if st.get('is_premium') else '👤 Regular'}` | 🖼 Poster: `{'Ready' if (st.get('poster_b64') or st.get('thumb_url')) else 'None'}`\n\n"
         f"🎞 **Staged Files ({len(lines)}):**\n{body}\n\n"
         f"👇 ভুল থাকলে ডিলিট করুন অথবা **Confirm** চাপুন:"
@@ -3006,12 +3325,8 @@ async def finalize_save_series(c, uid, mo):
     if not st: return
     try:
         await mo.edit_text("⏳ MongoDB-তে সিরিজ ও পোস্টার সেভ হচ্ছে...")
-        sid = ''.join(random.choices(string.ascii_letters + string.digits, k=8)); dbs = await get_extra_dbs_async(); tdb, ms = dbs[0], float('inf')
-        for d in dbs:
-            try:
-                s = await d.command("dbstats")
-                if s["dataSize"] < ms: ms = s["dataSize"]; tdb = d
-            except: pass
+        sid = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
+        tdb = await pick_least_used_db_async()
         conf = await get_config(); live_url = get_live_web_url(conf)
         thumb_url = ""
         if st.get("poster_b64"):
@@ -3019,9 +3334,19 @@ async def finalize_save_series(c, uid, mo):
         elif st.get("thumb_url"):
             thumb_url = st["thumb_url"]
         ft = f"{st['name']} ({st['year']})" if st.get("year") else st["name"]
-        ns = {"_id": sid, "type": "series", "title": ft, "name": st["name"], "year": st.get("year", ""), "category": st.get("category", "All"), "language": st.get("language", ""), "is_premium": st.get("is_premium", False), "file_id": None, "seasons": st.get("seasons", []), "thumb_url": thumb_url, "tg_thumb_id": st.get("tg_thumb_id"), "pinned": False, "ratings": [], "created_at": datetime.utcnow().isoformat() + "Z", "views": 0, "likes": [], "comments": []}
-        await tdb["files"].insert_one(ns); invalidate_home_cache(); await notify_new_post(c, ns, conf)
-        await mo.edit_text(f"✅ **সিরিজ ও পোস্টার MongoDB-তে সেভ হয়েছে!**\n📺 **{ft}** | 🆔 `{sid}`\n🖼 Poster URL: `{thumb_url or 'None'}`")
+        cats_list = [x for x in st.get("categories", []) if x and x != "All"]
+        cat_str = ", ".join(cats_list) if cats_list else st.get("category", "All")
+        ns = {
+            "_id": sid, "type": "series", "title": ft, "name": st["name"], "year": st.get("year", ""),
+            "category": cat_str, "categories": cats_list or ([cat_str] if cat_str != "All" else ["All"]),
+            "language": st.get("language", ""), "is_premium": st.get("is_premium", False),
+            "file_id": None, "seasons": st.get("seasons", []), "thumb_url": thumb_url, "tg_thumb_id": st.get("tg_thumb_id"),
+            "pinned": False, "ratings": [], "created_at": datetime.utcnow().isoformat() + "Z",
+            "views": 0, "likes": [], "comments": []
+        }
+        await tdb["files"].insert_one(ns); invalidate_home_cache()
+        asyncio.create_task(notify_new_post(c, ns, conf))
+        await mo.edit_text(f"✅ **সিরিজ ও পোস্টার MongoDB-তে সেভ হয়েছে!**\n📺 **{ft}** | 🆔 `{sid}`\n📂 Categories: `{cat_str}`\n🖼 Poster URL: `{thumb_url or 'None'}`")
     except Exception as e:
         traceback.print_exc()
         await mo.edit_text(f"❌ সেভ করতে সমস্যা হয়েছে: `{e}`")
@@ -3110,14 +3435,22 @@ async def show_edit_series_panel(mq, f_id, edit=True):
     doc, _ = await find_file_in_all_dbs(f_id, use_cache=False)
     if doc is None: txt = "❌ পাওয়া যায়নি!"; return await (mq.message.edit_text(txt) if edit else mq.reply(txt))
     ssns = doc.get("seasons", []); te = sum(len(s.get("episodes", [])) for s in ssns)
-    txt = f"📺 **Edit Series:** `{doc['title']}`\n🆔 `{f_id}` | 📂 `{doc.get('category','All')}` | 🌐 `{doc.get('language','None')}`\n📌 Pin: `{'Yes' if doc.get('pinned') else 'No'}` | 💎 VIP: `{'Yes' if doc.get('is_premium') else 'No'}`\n📚 Seasons: `{len(ssns)}` | Eps: `{te}`"
+    cats_disp = ", ".join(get_doc_categories(doc))
+    txt = f"📺 **Edit Series:** `{doc['title']}`\n🆔 `{f_id}` | 📂 `{cats_disp}` | 🌐 `{doc.get('language','None')}`\n📌 Pin: `{'Yes' if doc.get('pinned') else 'No'}` | 💎 VIP: `{'Yes' if doc.get('is_premium') else 'No'}`\n📚 Seasons: `{len(ssns)}` | Eps: `{te}`"
     btns = [[InlineKeyboardButton("✏️ Name/Year", callback_data=f"edsr_name_{f_id}"), InlineKeyboardButton("🖼 Poster", callback_data=f"edsr_poster_{f_id}")],
-            [InlineKeyboardButton("📂 Category", callback_data=f"edsr_cat_{f_id}"), InlineKeyboardButton("🌐 Language", callback_data=f"edsr_lang_{f_id}")],
+            [InlineKeyboardButton("📂 Categories", callback_data=f"edsr_cat_{f_id}"), InlineKeyboardButton("🌐 Language", callback_data=f"edsr_lang_{f_id}")],
             [InlineKeyboardButton("➕ Add Season", callback_data=f"edsr_addssn_{f_id}"), InlineKeyboardButton("📚 Manage Seasons", callback_data=f"edsr_mng_{f_id}")],
             [InlineKeyboardButton("📌 Pin", callback_data=f"edsr_pin_{f_id}"), InlineKeyboardButton("💎 Premium", callback_data=f"edsr_prem_{f_id}")],
             [InlineKeyboardButton("🗑 Delete Series", callback_data=f"edsr_del_{f_id}")]]
     if edit: await mq.message.edit_text(txt, reply_markup=InlineKeyboardMarkup(btns))
     else: await mq.reply(txt, reply_markup=InlineKeyboardMarkup(btns))
+
+async def show_edsr_cat_screen(mo, uid, f_id):
+    st = admin_steps.get(uid)
+    if not st: return
+    sel = st.get("categories", [])
+    mk, _ = await get_multi_cat_markup(f"edsrcat_tog_{f_id}", f"edsrcat_all_{f_id}", f"edsrcat_clr_{f_id}", f"edsrcat_save_{f_id}", sel, back_cb=f"edsrpick_{f_id}", done_label="💾 Save Categories")
+    await mo.edit_text(f"📂 **Categories সিলেক্ট করুন (একাধিক / আনলিমিটেড):**\n📌 নির্বাচিত: `{format_cats_str(sel)}`", reply_markup=mk)
 
 @app.on_callback_query(filters.regex(r"^edsr_") & filters.user(ADMIN_ID) & unique_cb)
 async def edsr_cb(c, q):
@@ -3137,8 +3470,9 @@ async def edsr_cb(c, q):
     elif act == "cat":
         cats = await get_categories_list()
         if not cats: return await q.answer("❌ আগে /setcategory দিয়ে ক্যাটাগরি অ্যাড করুন!", show_alert=True)
-        btns = [[InlineKeyboardButton(f"📂 {cn}", callback_data=f"edsrcat_{f_id}_{i}")] for i, cn in enumerate(cats)] + [[InlineKeyboardButton("⬅️ Back", callback_data=f"edsrpick_{f_id}")]]
-        return await q.message.edit_text("📂 Category সিলেক্ট করুন:", reply_markup=InlineKeyboardMarkup(btns))
+        cur_cats = [x for x in get_doc_categories(doc) if x != "All"]
+        admin_steps[q.from_user.id] = {"step": "edsr_cat_pick", "f_id": f_id, "categories": cur_cats}
+        return await show_edsr_cat_screen(q.message, q.from_user.id, f_id)
     elif act == "lang":
         ls = await get_languages_list()
         if not ls: return await q.answer("❌ আগে /setlanguage দিয়ে ভাষা অ্যাড করুন!", show_alert=True)
@@ -3153,10 +3487,38 @@ async def edsr_cb(c, q):
 
 @app.on_callback_query(filters.regex(r"^edsrcat_") & filters.user(ADMIN_ID) & unique_cb)
 async def edsrcat_cb(c, q):
-    _, rest = q.data.split("_", 1); f_id, idx = rest.rsplit("_", 1)
-    cats = await get_categories_list(); doc, tdb = await find_file_in_all_dbs(f_id, use_cache=False)
-    if doc is not None and tdb is not None: await tdb["files"].update_one({"_id": doc["_id"]}, {"$set": {"category": cats[int(idx)]}}); invalidate_home_cache()
-    await show_edit_series_panel(q, f_id, edit=True)
+    st = admin_steps.get(q.from_user.id)
+    if not st or "f_id" not in st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    f_id = st["f_id"]
+    cats = await get_categories_list()
+    sel = list(st.get("categories", []))
+    if q.data.startswith("edsrcat_tog_"):
+        idx = int(q.data.rsplit("_", 1)[1])
+        if 0 <= idx < len(cats):
+            cn = cats[idx]
+            if cn in sel: sel.remove(cn)
+            else: sel.append(cn)
+        st["categories"] = sel
+        await q.answer(f"নির্বাচিত: {len(sel)}টি")
+        return await show_edsr_cat_screen(q.message, q.from_user.id, f_id)
+    elif q.data.startswith("edsrcat_all_"):
+        st["categories"] = list(cats)
+        await q.answer(f"✅ সব ({len(cats)}টি) সিলেক্ট হয়েছে!")
+        return await show_edsr_cat_screen(q.message, q.from_user.id, f_id)
+    elif q.data.startswith("edsrcat_clr_"):
+        st["categories"] = []
+        await q.answer("🗑 ক্লিয়ার করা হয়েছে!")
+        return await show_edsr_cat_screen(q.message, q.from_user.id, f_id)
+    elif q.data.startswith("edsrcat_save_"):
+        admin_steps.pop(q.from_user.id, None)
+        doc, tdb = await find_file_in_all_dbs(f_id, use_cache=False)
+        if doc is not None and tdb is not None:
+            cats_list = [x for x in sel if x and x != "All"]
+            cat_str = ", ".join(cats_list) if cats_list else "All"
+            await tdb["files"].update_one({"_id": doc["_id"]}, {"$set": {"category": cat_str, "categories": cats_list or ["All"]}})
+            invalidate_home_cache()
+            await q.answer("✅ Categories সেভ হয়েছে!")
+        return await show_edit_series_panel(q, f_id, edit=True)
 
 @app.on_callback_query(filters.regex(r"^edsrlang_") & filters.user(ADMIN_ID) & unique_cb)
 async def edsrlang_cb(c, q):
@@ -3177,7 +3539,7 @@ async def handle_edsr_name(c, m):
 async def handle_edsr_poster(c, m):
     st = admin_steps.get(m.from_user.id)
     if not st or "f_id" not in st: return
-    f_id = st["f_id"]; msg = await m.reply("⏳ MongoDB-তে পোস্টার আপডেট হচ্ছে...")
+    f_id = st["f_id"]; msg = await m.reply("⏳ পোস্টার অপ্টিমাইজ ও MongoDB-তে আপডেট হচ্ছে...")
     try:
         enc, mime, tg_fid, err = await extract_image_from_message(c, m)
         if err or not enc:
@@ -3213,7 +3575,8 @@ async def handle_edsr_poster_url(c, m):
             r = await asyncio.to_thread(requests.get, url, timeout=10)
             ct = r.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
             if r.status_code == 200 and r.content and len(r.content) <= 10 * 1024 * 1024 and ct.startswith("image/"):
-                purl = await save_poster_to_mongo(tdb, f_id, base64.b64encode(r.content).decode("utf-8"), "image/jpeg" if ct == "image/jpg" else ct, live_url)
+                raw_c, mime_c = await asyncio.to_thread(_compress_cover_bytes_sync, r.content, "image/jpeg" if ct == "image/jpg" else ct)
+                purl = await save_poster_to_mongo(tdb, f_id, base64.b64encode(raw_c).decode("utf-8"), mime_c, live_url)
         except: pass
         await tdb["files"].update_one({"_id": doc["_id"]}, {"$set": {"thumb_url": purl, "tg_thumb_id": None, "branded_covers": {}}})
         invalidate_home_cache()
@@ -3476,6 +3839,7 @@ async def edsrconf_cb(c, q):
         invalidate_home_cache()
         await q.answer(f"✅ {len(pend)}টি ফাইল সাইটে সেভ হয়েছে!", show_alert=True)
     await show_edit_season_panel(q, f_id, si_ret, edit=True)
+
 # ==========================================
 # 9. LEGACY COMMANDS & SEPARATE ZONE / DIRECT LINK TASKS
 # ==========================================
@@ -3503,19 +3867,16 @@ async def filetype_cb(c, q): admin_steps[q.from_user.id]["is_premium"] = (q.data
 async def handle_admin_file(c, m):
     msg = await m.reply("⏳ সেভ হচ্ছে..."); sid = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
     fid = m.video.file_id if m.video else (m.document.file_id if m.document else m.audio.file_id)
-    dbs = await get_extra_dbs_async(); tdb, ms = dbs[0], float('inf')
-    for d in dbs:
-        try:
-            st = await d.command("dbstats")
-            if st["dataSize"] < ms: ms = st["dataSize"]; tdb = d
-        except: pass
+    tdb = await pick_least_used_db_async()
     st_data = admin_steps[m.from_user.id]
     conf = await get_config(); live_url = get_live_web_url(conf)
     thumb_url = ""
     if st_data.get("poster_b64"):
         thumb_url = await save_poster_to_mongo(tdb, sid, st_data["poster_b64"], st_data.get("poster_mime", "image/jpeg"), live_url)
-    nf = {"_id": sid, "title": st_data["title"], "category": "All", "is_premium": st_data.get("is_premium", False), "file_id": fid, "thumb_url": thumb_url, "tg_thumb_id": st_data.get("tg_thumb_id"), "created_at": datetime.utcnow().isoformat() + "Z", "views": 0, "likes": [], "comments": []}
-    await tdb["files"].insert_one(nf); del admin_steps[m.from_user.id]; invalidate_home_cache(); await notify_new_post(c, nf, conf); await msg.edit_text(f"✅ ফাইল ও পোস্টার MongoDB-তে অ্যাড হয়েছে! ID: `{sid}`")
+    nf = {"_id": sid, "title": st_data["title"], "name": st_data["title"], "category": "All", "categories": ["All"], "is_premium": st_data.get("is_premium", False), "file_id": fid, "thumb_url": thumb_url, "tg_thumb_id": st_data.get("tg_thumb_id"), "created_at": datetime.utcnow().isoformat() + "Z", "views": 0, "likes": [], "comments": []}
+    await tdb["files"].insert_one(nf); del admin_steps[m.from_user.id]; invalidate_home_cache()
+    asyncio.create_task(notify_new_post(c, nf, conf))
+    await msg.edit_text(f"✅ ফাইল ও পোস্টার MongoDB-তে অ্যাড হয়েছে! ID: `{sid}`")
 
 LEGACY_EXAMPLES = {
     "vidtitel": "`/vidtitel নতুন বাংলা নাটক`", "delfile": "`/delfile AbCd1234`",
@@ -3559,7 +3920,7 @@ async def cmd_legacy_router(c, m):
             return await m.reply("✅ সব ফাইল ডিলিট হয়েছে!")
         if cmd == "mongo":
             if len(parts) < 2: return await m.reply(f"❌ **উদাহরণ:** {LEGACY_EXAMPLES['mongo']}")
-            await AsyncIOMotorClient(parts[1], serverSelectionTimeoutMS=3000).server_info(); await mongos_col.insert_one({"uri": parts[1]}); EXTRA_URI_CACHE["uris"] = None; ASYNC_URI_CACHE["uris"] = None; invalidate_home_cache(); return await m.reply("✅ MongoDB যুক্ত হয়েছে!")
+            await AsyncIOMotorClient(parts[1], serverSelectionTimeoutMS=3000).server_info(); await mongos_col.insert_one({"uri": parts[1]}); EXTRA_URI_CACHE["uris"] = None; ASYNC_URI_CACHE["uris"] = None; TARGET_DB_CACHE["ts"] = 0; invalidate_home_cache(); return await m.reply("✅ MongoDB যুক্ত হয়েছে!")
         if cmd == "delmongo": dbs = await mongos_col.find().to_list(None); return await m.reply("ডিলিট:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"❌ {d['uri'][:25]}", callback_data=f"delmongo_{d['_id']}")] for d in dbs])) if dbs else await m.reply("❌ কোনো এক্সট্রা MongoDB নেই!")
         if cmd == "mongostats":
             dbs = await get_extra_dbs_async(); txt = "📊 **MongoDB Stats:**\n\n"
@@ -3694,7 +4055,7 @@ async def cmd_legacy_router(c, m):
         if cmd == "brodcast":
             if not m.reply_to_message: return await m.reply("❌ **নিয়ম:** কোনো মেসেজে রিপ্লাই করে `/brodcast` লিখুন।")
             msg = await m.reply("⏳ Broadcasting..."); s = 0
-            for u in await users_col.find().to_list(None):
+            for u in await users_col.find({}, {"_id": 1}).to_list(None):
                 try: await m.reply_to_message.copy(u["_id"], reply_markup=m.reply_to_message.reply_markup); s += 1; await asyncio.sleep(0.05)
                 except: pass
             return await msg.edit_text(f"✅ Sent to {s} users.")
@@ -3719,6 +4080,7 @@ async def legacy_del_cb(c, q):
     if pfx == "delmongo":
         EXTRA_URI_CACHE["uris"] = None
         ASYNC_URI_CACHE["uris"] = None
+        TARGET_DB_CACHE["ts"] = 0
     if pfx == "delch":
         invalidate_channel_cache()
     invalidate_home_cache()
@@ -3757,10 +4119,218 @@ async def legacy_auto_cb(c, q):
         await get_db(); td = await titles_col.find_one({"_id": ObjectId(q.data.split("_")[1])})
         admin_steps[q.from_user.id] = {"step": "auto_wait", "title": td["title"], "file_id": sd["file_id"], "thumb_url": ""}
         return await q.message.edit_text(f"✅ **{td['title']}**", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💎 Premium", callback_data="auto_prem")], [InlineKeyboardButton("👤 Regular", callback_data="auto_reg")]]))
-    sid = ''.join(random.choices(string.ascii_letters + string.digits, k=8)); dbs = await get_extra_dbs_async()
-    nf = {"_id": sid, "title": sd["title"], "category": "All", "is_premium": (q.data == "auto_prem"), "file_id": sd["file_id"], "thumb_url": sd["thumb_url"], "created_at": datetime.utcnow().isoformat() + "Z", "views": 0, "likes": [], "comments": []}
-    await dbs[0]["files"].insert_one(nf); del admin_steps[q.from_user.id]; invalidate_home_cache(); await notify_new_post(c, nf, await get_config()); await q.message.edit_text(f"✅ আপলোড সফল! ID: `{sid}`")
-    # ==========================================
+    sid = ''.join(random.choices(string.ascii_letters + string.digits, k=8)); tdb = await pick_least_used_db_async()
+    nf = {"_id": sid, "title": sd["title"], "name": sd["title"], "category": "All", "categories": ["All"], "is_premium": (q.data == "auto_prem"), "file_id": sd["file_id"], "thumb_url": sd["thumb_url"], "created_at": datetime.utcnow().isoformat() + "Z", "views": 0, "likes": [], "comments": []}
+    await tdb["files"].insert_one(nf); del admin_steps[q.from_user.id]; invalidate_home_cache()
+    asyncio.create_task(notify_new_post(c, nf, await get_config()))
+    await q.message.edit_text(f"✅ আপলোড সফল! ID: `{sid}`")
+
+# ==========================================
+# 9B. GROUP SMART SEARCH (BANGLA / ENGLISH -> 3-LANGUAGE REPLY: BN + EN + HI)
+# ==========================================
+_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_BN_PHONETIC = {
+    "অ": "o", "আ": "a", "ই": "i", "ঈ": "i", "উ": "u", "ঊ": "u", "ঋ": "ri",
+    "এ": "e", "ঐ": "oi", "ও": "o", "ঔ": "ou",
+    "া": "a", "ি": "i", "ী": "i", "ু": "u", "ূ": "u", "ৃ": "ri",
+    "ে": "e", "ৈ": "oi", "ো": "o", "ৌ": "ou", "্": "", "ং": "ng", "ঃ": "h", "ঁ": "n",
+    "ক": "k", "খ": "kh", "গ": "g", "ঘ": "gh", "ঙ": "ng",
+    "চ": "ch", "ছ": "ch", "জ": "j", "ঝ": "jh", "ঞ": "n",
+    "ট": "t", "ঠ": "th", "ড": "d", "ঢ": "dh", "ণ": "n",
+    "ত": "t", "থ": "th", "দ": "d", "ধ": "dh", "ন": "n",
+    "প": "p", "ফ": "f", "ব": "b", "ভ": "v", "ম": "m",
+    "য": "j", "র": "r", "ল": "l", "শ": "sh", "ষ": "sh", "স": "s", "হ": "h",
+    "ড়": "r", "ঢ়": "rh", "য়": "y", "ৎ": "t",
+    "ক্ষ": "kh", "জ্ঞ": "g"
+}
+_BN_WORDS = {
+    "মুভি": "", "সিরিজ": "", "নাটক": "", "ফিল্ম": "", "ফুল": "", "ভিডিও": "", "লিংক": "", "লিঙ্ক": "",
+    "ডাউনলোড": "", "বাংলা": "", "হিন্দি": "", "ইংলিশ": "", "ডাবড": "", "দিন": "", "দেন": "", "চাই": "",
+    "লাগবে": "", "ভাই": "", "প্লিজ": "", "কোথায়": "", "পাবো": "", "আছে": "", "কি": "",
+    "পয়েন্ট": "point", "ব্যাচেলর": "bachelor", "সিজন": "season", "এপিসোড": "episode",
+    "ম্যান": "man", "কিং": "king", "বয়": "boy", "গার্ল": "girl", "ওয়ার": "war", "লাভ": "love",
+    "হাউস": "house", "অ্যান্ড": "and", "এন্ড": "and", "দ্য": "the", "দ্যা": "the", "অফ": "of",
+    "স্পাইডার": "spider", "আয়রন": "iron", "ব্যাট": "bat", "সুপার": "super", "ডার্ক": "dark",
+    "পুষ্পা": "pushpa", "পুস্পা": "pushpa", "পাঠান": "pathaan", "জওয়ান": "jawan", "তুফান": "toofan",
+    "প্রিয়তমা": "priyotoma", "কেজিএফ": "kgf", "আরআরআর": "rrr", "বাহুবলী": "bahubali", "দঙ্গল": "dangal"
+}
+_EN_NOISE = {"movie", "movies", "full", "series", "web", "webseries", "drama", "film", "hd", "4k", "download", "link", "please", "pls", "bro", "vai", "bhai", "give", "send", "need", "want", "chahiye", "milega", "kahan", "dubbed", "hindi", "bangla", "bengali", "english", "sub", "esub"}
+
+def bn_to_latin(text):
+    s = str(text or "").translate(_BN_DIGITS).strip().lower()
+    for bw, ew in _BN_WORDS.items():
+        if bw in s:
+            s = s.replace(bw, f" {ew} ")
+    out = []
+    i = 0
+    while i < len(s):
+        if i + 2 < len(s) and s[i:i+3] in _BN_PHONETIC:
+            out.append(_BN_PHONETIC[s[i:i+3]])
+            i += 3
+            continue
+        ch = s[i]
+        out.append(_BN_PHONETIC.get(ch, ch))
+        i += 1
+    res = "".join(out)
+    res = re.sub(r"[^a-z0-9\s]", " ", res)
+    return re.sub(r"\s+", " ", res).strip()
+
+def _skeleton(latin):
+    s = re.sub(r"[^a-z0-9]", "", (latin or "").lower())
+    s = s.replace("ph", "f").replace("bh", "v").replace("oo", "u").replace("ee", "i").replace("aa", "a")
+    s = re.sub(r"[aeiouy]+", "", s)
+    return re.sub(r"(.)\1+", r"\1", s)
+
+def _clean_search_query(raw_text):
+    t = str(raw_text or "").translate(_BN_DIGITS).strip()
+    raw_low = re.sub(r"[^\w\s\u0980-\u09FF]", " ", t).strip()
+    tokens = [w for w in raw_low.split() if w.lower() not in _EN_NOISE and _BN_WORDS.get(w, w) != ""]
+    cleaned = " ".join(tokens).strip()
+    if len(cleaned) < 2:
+        cleaned = raw_low
+    return cleaned
+
+async def get_group_search_index():
+    now = time.time()
+    db_ver = get_db_cache_ver()
+    if GROUP_SEARCH_CACHE["items"] is not None and GROUP_SEARCH_CACHE["ver"] == db_ver and (now - GROUP_SEARCH_CACHE["ts"]) < 60:
+        return GROUP_SEARCH_CACHE["items"]
+    docs = await get_all_files_across_dbs(
+        {},
+        {"_id": 1, "title": 1, "name": 1, "year": 1, "type": 1, "category": 1, "categories": 1, "language": 1, "qualities.lang": 1, "seasons.episodes.qualities.lang": 1}
+    )
+    items = []
+    for d in docs:
+        title = str(d.get("title") or "").strip()
+        name = str(d.get("name") or title).strip()
+        if not title: continue
+        lat = bn_to_latin(name + " " + str(d.get("year") or ""))
+        lat_name = bn_to_latin(name)
+        items.append({
+            "_id": str(d["_id"]),
+            "title": title,
+            "name": name,
+            "type": d.get("type", "movie"),
+            "cats": get_doc_categories(d),
+            "langs": get_doc_all_languages(d),
+            "raw_low": title.lower(),
+            "raw_name": name.lower(),
+            "lat": lat,
+            "lat_name": lat_name,
+            "skel": _skeleton(lat_name),
+            "tokens": set(lat_name.split())
+        })
+    GROUP_SEARCH_CACHE["items"] = items
+    GROUP_SEARCH_CACHE["ts"] = now
+    GROUP_SEARCH_CACHE["ver"] = db_ver
+    return items
+
+async def search_group_matches(raw_query, max_results=3):
+    q_clean = _clean_search_query(raw_query)
+    if len(q_clean) < 2:
+        return []
+    q_low = q_clean.lower()
+    q_lat = bn_to_latin(q_clean)
+    q_skel = _skeleton(q_lat)
+    q_tokens = set(q_lat.split())
+    if len(q_lat) < 2 and len(q_low) < 2:
+        return []
+
+    items = await get_group_search_index()
+    scored = []
+    for it in items:
+        score = 0.0
+        if q_low == it["raw_name"] or q_low == it["raw_low"]:
+            score = 1.0
+        elif len(q_low) >= 3 and (q_low in it["raw_low"] or q_low in it["raw_name"]):
+            score = 0.94
+        elif len(q_lat) >= 3 and (q_lat == it["lat_name"] or q_lat in it["lat_name"] or q_lat in it["lat"]):
+            score = 0.91
+        elif q_tokens and it["tokens"]:
+            overlap = len(q_tokens & it["tokens"]) / max(len(q_tokens), 1)
+            if overlap >= 0.75 and len(q_lat) >= 3:
+                score = max(score, 0.84 + (0.08 * (len(q_tokens & it["tokens"]) / max(len(it["tokens"]), 1))))
+        if score < 0.80 and len(q_skel) >= 3 and len(it["skel"]) >= 3:
+            if q_skel == it["skel"]:
+                score = 0.89
+            elif q_skel in it["skel"] and len(q_skel) >= 4:
+                score = 0.83
+            else:
+                r_sk = difflib.SequenceMatcher(None, q_skel, it["skel"]).ratio()
+                r_lt = difflib.SequenceMatcher(None, q_lat, it["lat_name"]).ratio()
+                best_r = max(r_sk, r_lt)
+                if best_r >= 0.78:
+                    score = best_r
+        if score >= 0.78:
+            scored.append((score, it))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [x[1] for x in scored[:max_results]]
+
+def build_3lang_search_reply(matches):
+    lines = []
+    for i, it in enumerate(matches, 1):
+        t_icon = "📺 Series" if it["type"] == "series" else "🎬 Movie"
+        langs_str = ", ".join(it["langs"]) if it["langs"] else "Default / Original"
+        cats_str = ", ".join(it["cats"]) if it["cats"] else "All"
+        exact_name = it["name"] or it["title"]
+        lines.append(
+            f"**{i}. {it['title']}** ({t_icon})\n"
+            f"🌐 **Available Language / ভাষা / भाषा:** `{langs_str}`\n"
+            f"📂 Category: `{cats_str}`\n"
+            f"🔎 **Exact Search Name (কপি করুন):** `{exact_name}`"
+        )
+    body = "\n\n".join(lines)
+    txt = (
+        f"✅ **সার্চ রেজাল্ট পাওয়া গেছে!**\n\n"
+        f"{body}\n\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"🇧🇩 **বাংলা:** এই মুভি/সিরিজটি উপরে দেওয়া ভাষায় আপলোড করা আছে। বটে গিয়ে হুবহু উপরের **Exact Search Name**-এ ট্যাপ করে কপি করে সার্চ করুন।\n\n"
+        f"🇬🇧 **English:** Available in the language(s) shown above. Open the bot and search with the exact name shown above.\n\n"
+        f"🇮🇳 **हिन्दी:** यह मूवी/सीरीज़ ऊपर दी गई भाषा(ओं) में उपलब्ध है। बॉट में जाकर ठीक ऊपर दिया गया **Exact Search Name** लिखकर सर्च करें।"
+    )
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🍿 Bot-এ গিয়ে সার্চ করুন / Watch Now", url=f"https://t.me/{BOT_USERNAME}?start=home")]])
+    return txt, kb
+
+@app.on_message(filters.command(["search", "find"], case_sensitive=False) & unique_msg)
+async def cmd_search(c, m):
+    q = re.sub(r"^/\w+(?:@\w+)?\s*", "", (m.text or "").strip(), count=1).strip()
+    if not q:
+        return await m.reply(
+            "🔍 **সার্চ করার নিয়ম / How to search / सर्च कैसे करें:**\n\n"
+            "🇧🇩 উদাহরণ: `/search Pushpa` অথবা `/search পুষ্পা`\n"
+            "🇬🇧 Example: `/search Pushpa`\n"
+            "🇮🇳 उदाहरण: `/search Pushpa`"
+        )
+    matches = await search_group_matches(q)
+    if matches:
+        txt, kb = build_3lang_search_reply(matches)
+        return await m.reply(txt, reply_markup=kb)
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("📥 Request in Bot / বটে রিকোয়েস্ট করুন", url=f"https://t.me/{BOT_USERNAME}?start=home")]])
+    await m.reply(
+        f"❌ **`{q}` খুঁজে পাওয়া যায়নি!**\n\n"
+        f"🇧🇩 **বাংলা:** এই মুভি বা সিরিজটি এখনো আপলোড করা হয়নি। বটের Profile থেকে Movie Request পাঠান।\n"
+        f"🇬🇧 **English:** Not uploaded yet. Open the bot and send a Movie Request from Profile.\n"
+        f"🇮🇳 **हिन्दी:** यह मूवी/सीरीज़ अभी अपलोड नहीं हुई है। बॉट के Profile में जाकर Movie Request भेजें।",
+        reply_markup=kb
+    )
+
+@app.on_message(filters.group & filters.text & ~filters.regex(r"^/") & unique_msg)
+async def group_auto_search_handler(c, m):
+    try:
+        if not m.from_user or getattr(m.from_user, "is_bot", False):
+            return
+        txt_in = (m.text or "").strip()
+        if len(txt_in) < 2 or len(txt_in) > 80:
+            return
+        matches = await search_group_matches(txt_in)
+        if not matches:
+            return
+        txt, kb = build_3lang_search_reply(matches)
+        await m.reply(txt, reply_markup=kb)
+    except Exception as e:
+        print("Group Search Error:", e, flush=True)
+        # ==========================================
 # 10. FLASK WEB API & MONGODB POSTER HOSTING + STRICT AD + TG VERIFY + TUTORIALS
 # ==========================================
 @web.route('/poster/<poster_id>')
@@ -4708,7 +5278,9 @@ body.ready{background:#f4f5f7}
 @keyframes popIn{from{opacity:0;transform:scale(.88)}to{opacity:1;transform:scale(1)}}
 @keyframes pulseGlow{0%,100%{box-shadow:0 0 0 0 rgba(108,92,231,.45),0 0 12px rgba(236,72,153,.28)}50%{box-shadow:0 0 0 8px rgba(108,92,231,0),0 0 18px rgba(6,182,212,.45)}}
 @keyframes posterGlow{0%{box-shadow:0 4px 16px rgba(124,58,237,.28),0 0 0 1.5px rgba(124,58,237,.45)}50%{box-shadow:0 6px 22px rgba(236,72,153,.35),0 0 0 1.5px rgba(6,182,212,.65)}100%{box-shadow:0 4px 16px rgba(124,58,237,.28),0 0 0 1.5px rgba(124,58,237,.45)}}
-@keyframes neonBtnGlow{0%,100%{box-shadow:0 4px 14px rgba(108,92,231,.38),0 0 10px rgba(236,72,153,.28)}50%{box-shadow:0 4px 18px rgba(6,182,212,.48),0 0 14px rgba(124,58,237,.45)}}
+@keyframes detPosterNeon{0%{box-shadow:0 0 22px rgba(124,58,237,.6),0 0 38px rgba(236,72,153,.35),inset 0 0 12px rgba(6,182,212,.3)}50%{box-shadow:0 0 28px rgba(6,182,212,.75),0 0 44px rgba(124,58,237,.45),inset 0 0 16px rgba(236,72,153,.35)}100%{box-shadow:0 0 22px rgba(124,58,237,.6),0 0 38px rgba(236,72,153,.35),inset 0 0 12px rgba(6,182,212,.3)}}
+@keyframes neonBtnGlow{0%,100%{box-shadow:0 4px 15px rgba(108,92,231,.48),0 0 14px rgba(236,72,153,.35)}50%{box-shadow:0 4px 20px rgba(6,182,212,.58),0 0 18px rgba(124,58,237,.55)}}
+@keyframes neonTextGlow{0%,100%{text-shadow:0 0 10px rgba(124,58,237,.28),0 0 18px rgba(236,72,153,.2)}50%{text-shadow:0 0 14px rgba(6,182,212,.45),0 0 22px rgba(124,58,237,.35)}}
 @keyframes floatLogo{0%,100%{transform:translateY(0) scale(1)}50%{transform:translateY(-5px) scale(1.04)}}
 @keyframes spinRing{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
 @keyframes dotBlink{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.75)}}
@@ -4716,17 +5288,17 @@ body.ready{background:#f4f5f7}
 @keyframes rippleAnim{to{transform:scale(4);opacity:0}}
 @keyframes gentleBob{0%,100%{transform:translateY(0)}50%{transform:translateY(-2px)}}
 
-.anim-btn,button,.cat-pill,.lang-pill,.watch-pill,.q-btn,.s-tab,.btn-p,.unlock-opt,.p-like,.p-dl,.p-save,.tut-btn,.back-btn,.shr-c,.tut-lang-pill,.lang-big-btn{
+.anim-btn,button,.cat-pill,.lang-pill,.watch-pill,.q-btn,.s-tab,.btn-p,.unlock-opt,.p-like,.p-dl,.p-save,.tut-btn,.back-btn,.shr-c,.tut-lang-pill,.lang-big-btn,.tut-tg-btn{
   transition:transform .18s cubic-bezier(.34,1.56,.64,1),box-shadow .22s ease,background .25s ease;
   position:relative;overflow:hidden;
 }
-button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:active,.q-btn:active,.s-tab:active,.btn-p:active,.unlock-opt:active,.p-like:active,.p-dl:active,.p-save:active,.tut-btn:active,.tut-lang-pill:active,.lang-big-btn:active{
+button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:active,.q-btn:active,.s-tab:active,.btn-p:active,.unlock-opt:active,.p-like:active,.p-dl:active,.p-save:active,.tut-btn:active,.tut-lang-pill:active,.lang-big-btn:active,.tut-tg-btn:active{
   transform:scale(.92)!important;
 }
-.btn-p,.q-btn,.p-dl,.unlock-opt,.watch-pill,.tut-btn{animation:gradFlow 3.5s ease infinite,neonBtnGlow 3.2s ease-in-out infinite}
-.btn-p::after,.q-btn::after,.p-dl::after,.unlock-opt::after,.watch-pill::after,.tut-btn::after,.cat-pill.active::after,.p-like::after,.p-save::after,.s-tab.active::after,.lang-big-btn.active::after{
+.btn-p,.q-btn,.p-dl,.unlock-opt,.watch-pill,.tut-btn,.tut-tg-btn{animation:gradFlow 3.5s ease infinite,neonBtnGlow 3s ease-in-out infinite}
+.btn-p::after,.q-btn::after,.p-dl::after,.unlock-opt::after,.watch-pill::after,.tut-btn::after,.tut-tg-btn::after,.cat-pill.active::after,.p-like::after,.p-save::after,.s-tab.active::after,.lang-big-btn.active::after,.back-btn::after,.shr-c::after{
   content:"";position:absolute;top:0;left:-120%;width:55%;height:100%;
-  background:linear-gradient(90deg,transparent,rgba(255,255,255,.42),transparent);
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.45),transparent);
   transform:skewX(-20deg);animation:btnShine 2.5s infinite ease-in-out;pointer-events:none;
 }
 .ripple-fx{position:absolute;border-radius:50%;background:rgba(255,255,255,.45);transform:scale(0);animation:rippleAnim .5s linear;pointer-events:none}
@@ -4769,9 +5341,9 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 .feed-wrap{padding:4px 14px}.feed-card{background:#fff;border-radius:16px;margin-bottom:15px;overflow:hidden;border:1.5px solid transparent;background-image:linear-gradient(#fff,#fff),linear-gradient(120deg,#7c3aed,#ec4899,#06b6d4,#7c3aed);background-origin:border-box;background-clip:content-box,border-box;background-size:200% 200%;animation:fadeInSlide .3s ease,posterGlow 4s ease-in-out infinite;cursor:pointer;transition:transform .22s ease}
 .feed-card:active{transform:scale(.96)}
 .feed-img-w{position:relative;width:100%;aspect-ratio:16/9;background:#141624;overflow:hidden}.feed-img-w img{width:100%;height:100%;object-fit:cover;display:block;transition:filter .35s ease,transform .35s ease}
-.feed-img-w::after,.pin-img-w::after,.det-img-w::after{content:"";position:absolute;inset:0;background:linear-gradient(115deg,transparent 30%,rgba(255,255,255,.14) 50%,transparent 70%);transform:translateX(-120%);animation:btnShine 4.5s infinite ease-in-out;pointer-events:none;z-index:2}
+.feed-img-w::after,.pin-img-w::after,.det-img-w::after{content:"";position:absolute;inset:0;background:linear-gradient(115deg,transparent 30%,rgba(255,255,255,.16) 50%,transparent 70%);transform:translateX(-120%);animation:btnShine 4s infinite ease-in-out;pointer-events:none;z-index:2}
 .b-new{position:absolute;top:10px;left:10px;z-index:4;background:linear-gradient(90deg,#2979ff,#00b0ff);color:#fff;font-size:11px;font-weight:700;padding:3px 9px;border-radius:8px;box-shadow:0 2px 8px rgba(0,176,255,.4)}.b-type{position:absolute;top:10px;right:10px;z-index:4;background:rgba(0,0,0,.78);color:#fff;font-size:10.5px;padding:3px 8px;border-radius:8px;border:1px solid rgba(255,255,255,.18)}
-.feed-body{padding:10px 12px 12px 12px}.feed-title{font-size:15px;font-weight:700;margin-bottom:3px}.feed-meta{font-size:12px;color:#777;display:flex;justify-content:space-between}
+.feed-body{padding:10px 12px 12px 12px}.feed-title{font-size:15px;font-weight:700;margin-bottom:3px}.feed-meta{font-size:12px;color:#777;display:flex;justify-content:space-between;gap:8px}
 .car-wrap{display:flex;flex-wrap:nowrap;gap:12px;overflow-x:auto;-webkit-overflow-scrolling:touch;padding:4px 0 12px 0;scrollbar-width:none}.car-wrap::-webkit-scrollbar{display:none}
 .p-slide{flex:0 0 auto;min-width:78%;background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 4px 16px rgba(124,58,237,.16);border:1.5px solid rgba(124,58,237,.35)}.p-slide img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block}.p-slide-b{padding:10px 12px}
 .watch-pill{background:linear-gradient(90deg,#e63946,#d90429,#ff4d6d);background-size:200% 200%;color:#fff;border:none;padding:7px 17px;border-radius:20px;font-size:12.5px;font-weight:700;cursor:pointer}
@@ -4780,10 +5352,10 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
   position:absolute;bottom:8px;left:8px;z-index:6;
   display:inline-flex;align-items:center;gap:5px;
   padding:3px 10px;border-radius:10px;
-  background:rgba(10,12,24,0.78);backdrop-filter:blur(6px);
-  border:1px solid rgba(255,215,0,0.65);
+  background:rgba(10,12,24,0.82);backdrop-filter:blur(6px);
+  border:1px solid rgba(255,215,0,0.72);
   color:#fff;font-size:10.5px;font-weight:800;letter-spacing:0.4px;
-  box-shadow:0 2px 12px rgba(0,0,0,0.5),0 0 12px rgba(124,58,237,0.45);
+  box-shadow:0 2px 14px rgba(0,0,0,0.55),0 0 14px rgba(124,58,237,0.55);
   pointer-events:none;
 }
 .brand-mark::before{
@@ -4801,30 +5373,46 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
   box-shadow:0 4px 15px rgba(190,18,60,.45);border:1px solid rgba(255,255,255,.35);
 }
 
-.det-hdr{background:#fff;padding:12px 14px;display:flex;align-items:center;gap:12px;border-bottom:1px solid #eee;position:sticky;top:0;z-index:95}.back-btn{width:34px;height:34px;border-radius:50%;background:#f1f3f5;border:none;font-size:18px;cursor:pointer}
-.det-img-w{position:relative;width:100%;aspect-ratio:16/9;max-height:260px;background:#141624;overflow:hidden;animation:posterGlow 4s ease-in-out infinite}.det-img-w img{width:100%;height:100%;object-fit:cover;display:block;transition:filter .35s ease,transform .35s ease}.hd-b{position:absolute;top:12px;left:12px;z-index:4;background:#ffb703;color:#000;font-weight:800;font-size:11px;padding:3px 9px;border-radius:6px}
-.det-body{background:#fff;padding:14px 16px}.det-title{font-size:19px;font-weight:700;margin:0 0 8px 0}.d-tags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}.d-tag{background:#f1f5f9;color:#475569;padding:3px 10px;border-radius:12px;font-size:11.5px;font-weight:600}
-.stats-r{display:flex;justify-content:space-around;align-items:center;padding:10px 0;border-top:1px solid #f1f5f9;border-bottom:1px solid #f1f5f9;margin-bottom:12px}.stat-i{text-align:center;font-size:12px;color:#64748b}.stat-i b{display:block;font-size:15px;color:#111}
-.shr-c{width:40px;height:40px;border-radius:50%;background:#eef2ff;color:#4f46e5;border:1px solid #c7d2fe;font-size:16px;cursor:pointer;animation:pulseGlow 2.8s infinite}.tip-ban{background:#fff8eb;border:1px solid #fde68a;color:#92400e;padding:9px 12px;border-radius:10px;font-size:13px;font-weight:600;text-align:center;margin-bottom:10px}
-.tut-btn{display:block;margin:0 auto 12px auto;background:linear-gradient(90deg,#1d4ed8,#4f46e5,#ec4899);background-size:200% 200%;color:#fff;border:none;padding:9px 20px;border-radius:22px;font-size:13px;font-weight:700;cursor:pointer}
-.tut-box{display:none;margin:0 auto 14px auto;background:#0f172a;border-radius:14px;overflow:hidden;box-shadow:0 6px 22px rgba(79,70,229,.28);position:relative;border:1.5px solid #4f46e5}
+/* === DETAILS PAGE NEON LIGHTING & GLOW === */
+.det-hdr{background:linear-gradient(90deg,#ffffff,#f5f3ff,#ffffff);padding:12px 14px;display:flex;align-items:center;gap:12px;border-bottom:1.5px solid rgba(124,58,237,.28);box-shadow:0 4px 18px rgba(124,58,237,.18);position:sticky;top:0;z-index:95}
+.det-hdr b{background:linear-gradient(90deg,#4f46e5,#9333ea,#ec4899);-webkit-background-clip:text;-webkit-text-fill-color:transparent;animation:neonTextGlow 3s ease-in-out infinite}
+.back-btn{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#eef2ff,#e0e7ff);color:#4f46e5;border:1.5px solid rgba(99,102,241,.45);font-size:18px;font-weight:700;cursor:pointer;box-shadow:0 0 12px rgba(99,102,241,.35)}
+.det-img-w{position:relative;width:calc(100% - 20px);margin:10px auto 4px auto;border-radius:18px;aspect-ratio:16/9;max-height:260px;background:#141624;overflow:hidden;border:2px solid transparent;background-image:linear-gradient(#141624,#141624),linear-gradient(120deg,#7c3aed,#ec4899,#06b6d4,#7c3aed);background-origin:border-box;background-clip:content-box,border-box;background-size:200% 200%;animation:gradFlow 4s ease infinite,detPosterNeon 3.5s ease-in-out infinite}
+.det-img-w img{width:100%;height:100%;object-fit:cover;display:block;transition:filter .35s ease,transform .35s ease}
+.hd-b{position:absolute;top:12px;left:12px;z-index:4;background:linear-gradient(90deg,#ffb703,#fb8500);color:#000;font-weight:800;font-size:11px;padding:3px 10px;border-radius:8px;box-shadow:0 0 14px rgba(255,183,3,.75)}
+.det-body{background:#fff;padding:14px 16px;margin-top:8px;border-top:1px solid rgba(124,58,237,.15);box-shadow:0 -4px 20px rgba(124,58,237,.08)}
+.det-title{font-size:20px;font-weight:800;margin:0 0 10px 0;background:linear-gradient(90deg,#1e1b4b,#6d28d9,#be185d);-webkit-background-clip:text;-webkit-text-fill-color:transparent;animation:neonTextGlow 3.2s ease-in-out infinite}
+.d-tags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.d-tag{background:linear-gradient(135deg,#eef2ff,#fdf2f8);color:#4338ca;border:1px solid rgba(124,58,237,.3);padding:4px 11px;border-radius:12px;font-size:11.5px;font-weight:700;box-shadow:0 2px 10px rgba(124,58,237,.18)}
+.stats-r{display:flex;justify-content:space-around;align-items:center;padding:11px 6px;border-radius:16px;background:linear-gradient(180deg,#faf5ff,#ffffff);border:1.5px solid rgba(124,58,237,.25);box-shadow:0 4px 16px rgba(124,58,237,.14);margin-bottom:12px}
+.stat-i{text-align:center;font-size:12px;color:#64748b;font-weight:600}.stat-i b{display:block;font-size:16px;color:#4f46e5;text-shadow:0 0 10px rgba(99,102,241,.35)}
+.shr-c{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,#eef2ff,#e0e7ff);color:#4f46e5;border:1.5px solid #818cf8;font-size:17px;cursor:pointer;animation:pulseGlow 2.4s infinite;box-shadow:0 0 14px rgba(99,102,241,.45)}
+.tip-ban{background:linear-gradient(90deg,#fffbeb,#fef3c7,#fffbeb);border:1.5px solid #f59e0b;color:#92400e;padding:10px 12px;border-radius:12px;font-size:13px;font-weight:700;text-align:center;margin-bottom:12px;box-shadow:0 0 15px rgba(245,158,11,.28);text-shadow:0 0 8px rgba(245,158,11,.2)}
+.tut-btn{display:block;margin:0 auto 12px auto;background:linear-gradient(90deg,#2563eb,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border:1.5px solid rgba(255,255,255,.35);padding:10px 22px;border-radius:24px;font-size:13.5px;font-weight:700;cursor:pointer;text-shadow:0 0 10px rgba(255,255,255,.45)}
+.tut-box{display:none;margin:0 auto 14px auto;background:#0f172a;border-radius:14px;overflow:hidden;box-shadow:0 0 24px rgba(79,70,229,.45);position:relative;border:2px solid #6366f1}
 .tut-lang-row{display:flex;gap:6px;overflow-x:auto;padding:8px 10px;background:#1e293b;scrollbar-width:none}.tut-lang-row::-webkit-scrollbar{display:none}
 .tut-lang-pill{flex:0 0 auto;background:#334155;color:#e2e8f0;border:1px solid #475569;padding:5px 12px;border-radius:16px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}
-.tut-lang-pill.active{background:linear-gradient(90deg,#06b6d4,#6366f1);color:#fff;border-color:transparent;box-shadow:0 2px 10px rgba(6,182,212,.45)}
+.tut-lang-pill.active{background:linear-gradient(90deg,#06b6d4,#6366f1);color:#fff;border-color:transparent;box-shadow:0 0 12px rgba(6,182,212,.6)}
 .tut-box video{width:100%;max-height:250px;display:block;background:#000}
 .tut-status{color:#e2e8f0;font-size:12px;text-align:center;padding:6px;background:rgba(15,23,42,.9)}
-.tut-tg-btn{width:100%;border:none;background:linear-gradient(90deg,#0ea5e9,#2563eb);color:#fff;padding:10px;font-size:13px;font-weight:700;cursor:pointer}
+.tut-tg-btn{width:100%;border:none;background:linear-gradient(90deg,#0ea5e9,#2563eb,#7c3aed);background-size:200% 200%;color:#fff;padding:11px;font-size:13px;font-weight:700;cursor:pointer;text-shadow:0 0 8px rgba(255,255,255,.4)}
 
 .act-r{display:flex;gap:10px;margin-bottom:14px}
-.p-like{flex:1;background:#fff;border:1.5px solid #fda4af;color:#e11d48;padding:10px;border-radius:25px;font-weight:700;cursor:pointer;box-shadow:0 3px 10px rgba(225,29,72,.14)}.p-dl{flex:1.2;background:linear-gradient(90deg,#0f172a,#334155,#4f46e5);background-size:200% 200%;border:none;color:#fff;padding:10px;border-radius:25px;font-weight:700;cursor:pointer}.p-save{flex:1;background:#fff;border:1.5px solid #fed7aa;color:#d97706;padding:10px;border-radius:25px;font-weight:700;cursor:pointer;box-shadow:0 3px 10px rgba(217,119,6,.14)}
-.sel-box{background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:12px;margin-bottom:14px}.q-grid{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.q-btn{background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border:none;padding:9px 14px;border-radius:11px;font-size:13px;font-weight:700;cursor:pointer}
+.p-like{flex:1;background:linear-gradient(135deg,#fff1f2,#ffe4e6);border:1.5px solid #fb7185;color:#e11d48;padding:11px;border-radius:25px;font-weight:700;cursor:pointer;box-shadow:0 0 14px rgba(244,63,94,.32);text-shadow:0 0 6px rgba(244,63,94,.2)}
+.p-dl{flex:1.25;background:linear-gradient(90deg,#4f46e5,#7c3aed,#06b6d4);background-size:200% 200%;border:1.5px solid rgba(255,255,255,.35);color:#fff;padding:11px;border-radius:25px;font-weight:700;cursor:pointer;text-shadow:0 0 10px rgba(255,255,255,.45)}
+.p-save{flex:1;background:linear-gradient(135deg,#fffbeb,#fef3c7);border:1.5px solid #fbbf24;color:#d97706;padding:11px;border-radius:25px;font-weight:700;cursor:pointer;box-shadow:0 0 14px rgba(245,158,11,.32);text-shadow:0 0 6px rgba(245,158,11,.2)}
+.sel-box{background:linear-gradient(180deg,#f8fafc,#f5f3ff);border:1.5px solid rgba(124,58,237,.35);border-radius:16px;padding:14px;margin-bottom:14px;box-shadow:0 0 18px rgba(124,58,237,.16)}
+.q-grid{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.q-btn{background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border:1px solid rgba(255,255,255,.3);padding:10px 15px;border-radius:12px;font-size:13px;font-weight:700;cursor:pointer;text-shadow:0 0 8px rgba(255,255,255,.35)}
 .lang-sel-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:8px 0 12px 0}
 .lang-sel-grid.one{grid-template-columns:1fr}
-.lang-big-btn{background:#fff;border:2px solid #cbd5e1;color:#1e293b;padding:13px 12px;border-radius:14px;font-size:14.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:7px;box-shadow:0 3px 12px rgba(79,70,229,.12)}
-.lang-big-btn.active{background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;animation:gradFlow 3s ease infinite,neonBtnGlow 3s infinite;color:#fff;border-color:transparent}
-.s-tab{flex:0 0 auto;width:max-content;background:#fff;border:1px solid #cbd5e1;color:#334155;padding:7px 14px;border-radius:10px;font-size:12.5px;font-weight:700;cursor:pointer;white-space:nowrap}.s-tab.active{background:linear-gradient(90deg,#111827,#4f46e5);color:#fff;border-color:#4f46e5;box-shadow:0 3px 12px rgba(79,70,229,.35)}.ep-card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px;margin-top:8px;animation:fadeInSlide .22s ease}
-.rate-c{background:#fffbeb;border:1px solid #fde68a;border-radius:14px;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;font-size:13px;font-weight:600}.star-b{font-size:20px;color:#cbd5e1;background:none;border:none;cursor:pointer;padding:0 2px}.star-b.lit{color:#f59e0b}
-.cmt-sec{background:#fff;margin-top:10px;padding:14px 16px 80px 16px}.cmt-bar{position:fixed;bottom:0;left:0;width:100%;background:#fff;padding:10px 14px;border-top:1px solid #eee;display:none;gap:10px;z-index:120}.cmt-bar input{flex:1;background:#f1f5f9;border:none;border-radius:22px;padding:10px 16px;outline:none;font-size:14px}.cmt-bar button{width:40px;height:40px;border-radius:50%;background:linear-gradient(135deg,#4f46e5,#ec4899);color:#fff;border:none;font-size:16px;cursor:pointer}
+.lang-big-btn{background:#fff;border:2px solid #a5b4fc;color:#1e293b;padding:13px 12px;border-radius:14px;font-size:14.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:7px;box-shadow:0 0 14px rgba(99,102,241,.22)}
+.lang-big-btn.active{background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;animation:gradFlow 3s ease infinite,neonBtnGlow 3s infinite;color:#fff;border-color:transparent;text-shadow:0 0 8px rgba(255,255,255,.45)}
+.s-tab{flex:0 0 auto;width:max-content;background:#fff;border:1.5px solid #a5b4fc;color:#334155;padding:7px 14px;border-radius:10px;font-size:12.5px;font-weight:700;cursor:pointer;white-space:nowrap;box-shadow:0 2px 10px rgba(99,102,241,.16)}.s-tab.active{background:linear-gradient(90deg,#111827,#4f46e5,#7c3aed);color:#fff;border-color:#6366f1;box-shadow:0 0 16px rgba(79,70,229,.55);text-shadow:0 0 8px rgba(255,255,255,.4)}
+.ep-card{background:#fff;border:1.5px solid rgba(124,58,237,.25);border-radius:12px;padding:11px;margin-top:9px;box-shadow:0 3px 14px rgba(124,58,237,.12);animation:fadeInSlide .22s ease}
+.rate-c{background:linear-gradient(90deg,#fffbeb,#fef3c7);border:1.5px solid #fbbf24;border-radius:14px;padding:11px 14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;font-size:13px;font-weight:700;box-shadow:0 0 16px rgba(245,158,11,.24)}.star-b{font-size:22px;color:#cbd5e1;background:none;border:none;cursor:pointer;padding:0 2px}.star-b.lit{color:#f59e0b;text-shadow:0 0 10px rgba(245,158,11,.65)}
+.cmt-sec{background:#fff;margin-top:10px;padding:14px 16px 80px 16px;border-top:1.5px solid rgba(124,58,237,.18)}.cmt-sec h4{color:#4f46e5;text-shadow:0 0 8px rgba(99,102,241,.2)}
+.cmt-bar{position:fixed;bottom:0;left:0;width:100%;background:#fff;padding:10px 14px;border-top:1.5px solid rgba(124,58,237,.28);box-shadow:0 -4px 18px rgba(124,58,237,.16);display:none;gap:10px;z-index:120}.cmt-bar input{flex:1;background:#f1f5f9;border:1.5px solid #cbd5e1;border-radius:22px;padding:10px 16px;outline:none;font-size:14px}.cmt-bar button{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,#4f46e5,#ec4899);color:#fff;border:none;font-size:16px;cursor:pointer;box-shadow:0 0 14px rgba(124,58,237,.5)}
 .card-box{background:#fff;border-radius:16px;padding:16px;margin:12px 14px;box-shadow:0 3px 12px rgba(124,58,237,.08);border:1px solid #e2e8f0;animation:fadeInSlide .25s ease}.btn-p{width:100%;background:linear-gradient(90deg,#6c5ce7,#4f46e5,#ec4899);background-size:200% 200%;color:#fff;border:none;padding:11px;border-radius:12px;font-weight:700;font-size:14px;cursor:pointer}
 
 .tools-hero{text-align:center;padding:12px 14px 4px 14px}.tools-stats{display:flex;gap:10px;padding:10px 14px}.t-stat{flex:1;background:#fff;border-radius:16px;padding:12px 8px;text-align:center;box-shadow:0 3px 10px rgba(0,0,0,.05)}.t-stat b{font-size:20px;display:block}
@@ -4948,7 +5536,7 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 </div>
 
 <div id="page-details" class="page">
-  <div class="det-hdr"><button class="back-btn" onclick="closeDetails()">❮</button><b style="font-size:16px;">Video Details</b></div>
+  <div class="det-hdr"><button class="back-btn" onclick="closeDetails()">❮</button><b style="font-size:16px;">✨ Video Details</b></div>
   <div class="det-img-w" id="det-poster-wrap" onclick="handleDetPosterTap()">
     <img id="det-poster" src="">
     <div class="hd-b">HD</div>
@@ -5048,8 +5636,15 @@ const initialUserState={{ initial_user_json | safe }};
 function brandBadgeHtml(){
   return brandName?`<div class="brand-mark">${brandName}</div>`:'';
 }
+function getFileCats(f){
+  if(!f)return ['All'];
+  if(Array.isArray(f.categories)&&f.categories.length)return f.categories;
+  const c=(f.category||'All').trim();
+  if(!c||c==='All')return ['All'];
+  return c.split(',').map(x=>x.trim()).filter(Boolean);
+}
 function isAdult(f){
-  return ((f&&f.category)||'').includes('18');
+  return getFileCats(f).some(c=>c.includes('18'));
 }
 
 function ensureZoneSdk(zid){
@@ -5264,17 +5859,19 @@ function buildPosterCardHtml(f, i, pfx, badgeHtml){
   const imgCls=adult?'adult-blur':'';
   const tapAttr=adult?`onclick="revealCardPoster('${key}','${f._id}',event)"`:'';
   const blurOv=adult?`<div class="blur-ov" id="blurov-${key}"><span>🔞 Tap Poster to View</span></div>`:'';
-  return `<div class="feed-card" onclick="openDetails('${f._id}')"><div class="feed-img-w" ${tapAttr}><img id="pimg-${key}" class="${imgCls}" loading="${i<2?'eager':'lazy'}" decoding="async" src="${f.thumb_url||'/poster/default'}">${badgeHtml}${brandBadgeHtml()}${blurOv}</div><div class="feed-body"><div class="feed-title">${f.title}</div><div class="feed-meta"><span>${timeAgo(f.created_at)}</span><span>${f.category||''} ${f.language?'• '+f.language:''}</span></div></div></div>`;
+  const catLbl=getFileCats(f).join(', ');
+  return `<div class="feed-card" onclick="openDetails('${f._id}')"><div class="feed-img-w" ${tapAttr}><img id="pimg-${key}" class="${imgCls}" loading="${i<2?'eager':'lazy'}" decoding="async" src="${f.thumb_url||'/poster/default'}">${badgeHtml}${brandBadgeHtml()}${blurOv}</div><div class="feed-body"><div class="feed-title">${f.title}</div><div class="feed-meta"><span>${timeAgo(f.created_at)}</span><span>${catLbl} ${f.language?'• '+f.language:''}</span></div></div></div>`;
 }
 
 function renderFeed(){
   const q=(document.getElementById('search-inp').value||'').toLowerCase();
   const list=allFiles.filter(f=>{
     if(!matchesType(f))return false;
+    const fCats=getFileCats(f);
     if(activeCat==='All'){
       if(isAdult(f))return false;
     } else {
-      if((f.category||'All')!==activeCat)return false;
+      if(!fCats.includes(activeCat))return false;
     }
     if(activeLang!=='All'){
       const langs=getFileAvailLangs(f);
@@ -5338,7 +5935,7 @@ function handleDetPosterTap(){
 }
 function openDetails(id){
   curFile=allFiles.find(f=>f._id===id); if(!curFile)return;
-  if(isAdult(curFile)&&sessionStorage.getItem('age_18_ok')!=='1'){pendingCat=curFile.category;document.getElementById('age-modal').style.display='flex';return;}
+  if(isAdult(curFile)&&sessionStorage.getItem('age_18_ok')!=='1'){pendingCat=getFileCats(curFile).find(c=>c.includes('18'))||curFile.category;document.getElementById('age-modal').style.display='flex';return;}
   curSeasonIdx=0; curSelectedLang=null;
   document.getElementById('main-chrome').style.display='none'; document.getElementById('bottom-nav').style.display='none'; document.getElementById('float-search-btn').style.display='none';
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active')); document.getElementById('page-details').classList.add('active'); document.getElementById('cmt-bar').style.display='flex'; window.scrollTo(0,0);
@@ -5354,8 +5951,9 @@ function openDetails(id){
   document.getElementById('det-likes').innerText=(curFile.likes||[]).length; document.getElementById('det-views').innerText=curFile.views||0;
   document.getElementById('det-cmts-cnt').innerText=(curFile.comments||[]).length; document.getElementById('cmt-cnt-h').innerText=(curFile.comments||[]).length;
   const fLangs=getFileAvailLangs(curFile);
-  let tags=[]; if(curFile.year)tags.push(curFile.year); if(curFile.category)tags.push(curFile.category);
-  if(fLangs.length)fLangs.forEach(l=>tags.push(l)); else if(curFile.language)tags.push(curFile.language);
+  let tags=[]; if(curFile.year)tags.push(curFile.year);
+  getFileCats(curFile).forEach(c=>{if(c&&c!=='All'&&!tags.includes(c))tags.push(c);});
+  if(fLangs.length)fLangs.forEach(l=>{if(!tags.includes(l))tags.push(l);}); else if(curFile.language)tags.push(curFile.language);
   document.getElementById('det-tags').innerHTML=tags.map(t=>`<span class="d-tag">${t}</span>`).join('');
   document.getElementById('btn-save').innerText=(userState.favorites||[]).includes(id)?'✅ Saved':'🔖 Save';
   document.getElementById('btn-like').innerText=(curFile.likes||[]).includes(userId)?'❤️ Liked':'🤍 Like';
@@ -6309,10 +6907,15 @@ def _fetch_home_payload():
         config = shell["config"]
         live_url = get_live_web_url(config)
 
+        proj = {"branded_covers": 0, "non_video_fids": 0, "file_id": 0, "tg_thumb_id": 0}
+        def _q_db(d):
+            try: return list(d["files"].find({}, proj).sort("_id", -1))
+            except: return []
+
+        futs = [WEB_POOL.submit(_q_db, d) for d in get_extra_dbs_sync()]
         raw_files = []
-        for d in get_extra_dbs_sync():
-            try: raw_files.extend(list(d["files"].find().sort("_id", -1)))
-            except: pass
+        for ft in futs:
+            raw_files.extend(ft.result())
 
         files = []
         for doc in raw_files:
@@ -6347,6 +6950,7 @@ def _fetch_home_payload():
                 })
             indexed_seasons.sort(key=lambda x: natural_sort_key(x["season_no"]))
 
+            doc_cats = get_doc_categories(doc)
             clean_doc = {
                 "_id": fid,
                 "type": doc.get("type", "movie"),
@@ -6354,6 +6958,7 @@ def _fetch_home_payload():
                 "name": doc.get("name", ""),
                 "year": doc.get("year", ""),
                 "category": doc.get("category", "All"),
+                "categories": doc_cats,
                 "language": doc.get("language", ""),
                 "is_premium": bool(doc.get("is_premium", False)),
                 "thumb_url": tu,
@@ -6474,6 +7079,7 @@ async def main_bot():
     try:
         commands = [
             BotCommand("start", "বট স্টার্ট করুন"),
+            BotCommand("search", "মুভি বা সিরিজ সার্চ করুন"),
             BotCommand("tutorial", "টিউটোরিয়াল ভিডিও দেখুন"),
             BotCommand("cmd", "সকল কমান্ড ও উদাহরণ (Admin)"),
             BotCommand("stats", "বট স্ট্যাটিস্টিকস (Admin)"),
@@ -6487,6 +7093,7 @@ async def main_bot():
             BotCommand("delupcoming", "আপকামিং ডিলিট (Admin)"),
             BotCommand("setcategory", "ক্যাটাগরি এড (Admin)"),
             BotCommand("deletecategory", "ক্যাটাগরি ডিলিট (Admin)"),
+            BotCommand("loadtime", "ফাইল লোডিং সময় সেট (Admin)"),
             BotCommand("blar", "১৮+ পোস্টার অটো ব্লার সময় (Admin)"),
             BotCommand("brand", "পোস্টারে ব্র্যান্ড নাম সেট (Admin)"),
             BotCommand("delbrand", "ব্র্যান্ড নাম রিমুভ (Admin)"),
