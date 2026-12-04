@@ -1598,7 +1598,6 @@ async def cmd_uptime(c, m):
         f"⚡ Last Ping: `{last_ago}s ago` (`{UPTIME_STATS['last_ms']} ms`)\n"
         f"🌐 Monitor URL: `{get_live_web_url()}/ping`"
     )
-
 @app.on_message(filters.command("cmd", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_list(c, m):
     part1 = """🛠 **সকল কমান্ড ও ব্যবহারের উদাহরণ (পর্ব ১/২):**
@@ -1636,7 +1635,8 @@ async def cmd_list(c, m):
 
     part2 = """🛠 **সকল কমান্ড ও ব্যবহারের উদাহরণ (পর্ব ২/২):**
 
-💰 **Strict Ad, Wait Time, Monetag, Steps, Redeem & Telegram Tasks:**
+💰 **Ad Browser, Strict Ad, Wait Time, Monetag, Steps, Redeem & Telegram Tasks:**
+• /brouser — ডাইরেক্ট লিংক অ্যাড কোথায় চালু হবে সিলেক্ট (Chrome Tab / Default Browser / Personal Browser)
 • /strictad — অ্যাড শেষ না করে ব্যাক দিলে কিছু পাবে না (`on` / `off`)
   কপি: `/strictad on`
 • /regwait — রেগুলার ডাইরেক্ট অ্যাডের সময় (সেকেন্ড)
@@ -1674,8 +1674,8 @@ async def cmd_list(c, m):
     ])
     kb2 = InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 /stats", callback_data="cmdrun_stats"), InlineKeyboardButton("🤖 /uptime", callback_data="cmdrun_uptime")],
-        [InlineKeyboardButton("🆔 /addzoonid", callback_data="cmdrun_addzoonid"), InlineKeyboardButton("💎 /Premiumuserlist", callback_data="cmdrun_premiumuserlist")],
-        [InlineKeyboardButton("🗄 /mongostats", callback_data="cmdrun_mongostats")]
+        [InlineKeyboardButton("🌐 /brouser", callback_data="cmdrun_brouser"), InlineKeyboardButton("🆔 /addzoonid", callback_data="cmdrun_addzoonid")],
+        [InlineKeyboardButton("💎 /Premiumuserlist", callback_data="cmdrun_premiumuserlist"), InlineKeyboardButton("🗄 /mongostats", callback_data="cmdrun_mongostats")]
     ])
     await m.reply(part1, reply_markup=kb1)
     await m.reply(part2, reply_markup=kb2)
@@ -1692,11 +1692,61 @@ async def cmdrun_cb(c, q):
     dispatch = {
         "movies": cmd_movies, "addseries": cmd_addseries, "editemovies": cmd_edit_movies,
         "editeseries": cmd_edit_series, "setcategory": cmd_setcategory, "setlanguage": cmd_setlanguage,
-        "addupcoming": cmd_addupcoming, "addzoonid": cmd_addzoonid, "stats": cmd_stats,
+        "addupcoming": cmd_addupcoming, "brouser": cmd_brouser, "addzoonid": cmd_addzoonid, "stats": cmd_stats,
         "uptime": cmd_uptime, "premiumuserlist": cmd_premiumuserlist, "mongostats": cmd_legacy_router, "cancel": cmd_cancel
     }
     fn = dispatch.get(act)
     if fn: await fn(c, fm)
+
+def _ad_browser_label(mode):
+    return {
+        "chrome": "🌐 Chrome Tab (Google Chrome)",
+        "default": "📱 Default Browser (Telegram/System)",
+        "inapp": "🔒 Personal Browser (WebApp Frame)"
+    }.get(mode, "🔒 Personal Browser (WebApp Frame)")
+
+async def show_ad_browser_menu(mq, mode, edit=False):
+    btns = [
+        [InlineKeyboardButton(f"{'✅ ' if mode == 'chrome' else ''}🌐 Chrome Tab (Play Store + All Ads)", callback_data="setadbr_chrome")],
+        [InlineKeyboardButton(f"{'✅ ' if mode == 'default' else ''}📱 Default Browser (Telegram / System)", callback_data="setadbr_default")],
+        [InlineKeyboardButton(f"{'✅ ' if mode == 'inapp' else ''}🔒 Personal Browser (WebApp Frame)", callback_data="setadbr_inapp")]
+    ]
+    txt = (
+        f"🌐 **Ad Browser Selection (অ্যাড কোথায় চালু হবে):**\n\n"
+        f"📌 বর্তমান মোড: **{_ad_browser_label(mode)}**\n\n"
+        f"• **Chrome Tab:** সরাসরি Google Chrome ট্যাবে অ্যাড খুলবে (Play Store সহ সব অ্যাড দেখাবে)\n"
+        f"• **Default Browser:** টেলিগ্রাম / ফোনের ডিফল্ট ব্রাউজারে অ্যাড খুলবে\n"
+        f"• **Personal Browser:** মিনি অ্যাপের ভেতরে পার্সোনাল ফ্রেমে অ্যাড খুলবে (লিংকসহ)\n\n"
+        f"👇 যেকোনো একটি সিলেক্ট করুন:"
+    )
+    if edit:
+        await mq.edit_text(txt, reply_markup=InlineKeyboardMarkup(btns))
+    else:
+        await mq.reply(txt, reply_markup=InlineKeyboardMarkup(btns))
+
+@app.on_message(filters.command(["brouser", "browser", "adbrowser"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
+async def cmd_brouser(c, m):
+    await get_db()
+    parts = m.text.split(None, 1)
+    if len(parts) > 1:
+        arg = parts[1].strip().lower()
+        mode_map = {"chrome": "chrome", "default": "default", "inapp": "inapp", "personal": "inapp", "on": "inapp", "off": "chrome"}
+        if arg in mode_map:
+            mode = mode_map[arg]
+            await config_col.update_one({"_id": "settings"}, {"$set": {"ad_browser": mode}}, upsert=True)
+            invalidate_home_cache()
+            return await show_ad_browser_menu(m, mode, edit=False)
+    conf = await get_config()
+    await show_ad_browser_menu(m, conf.get("ad_browser", "inapp"), edit=False)
+
+@app.on_callback_query(filters.regex(r"^setadbr_") & filters.user(ADMIN_ID) & unique_cb)
+async def setadbr_cb(c, q):
+    mode = q.data.split("_", 1)[1]
+    await get_db()
+    await config_col.update_one({"_id": "settings"}, {"$set": {"ad_browser": mode}}, upsert=True)
+    invalidate_home_cache()
+    await q.answer(f"✅ {_ad_browser_label(mode)} সেট হয়েছে!", show_alert=True)
+    await show_ad_browser_menu(q.message, mode, edit=True)
 
 @app.on_message(filters.command("stats", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_stats(c, m):
@@ -1716,6 +1766,7 @@ async def cmd_stats(c, m):
             f"💎 Premium Users: `{pu}`\n👤 Regular Users: `{max(0, tu - pu)}`\n"
             f"🗄 MongoDBs: `{len(dbs)}`\n"
             f"🔒 Protect Movie/Series: `{'ON' if pm else 'OFF'}` | 🔞 Protect 18+: `{'ON' if pa else 'OFF'}`\n"
+            f"🌐 Ad Browser: `{_ad_browser_label(conf.get('ad_browser', 'inapp'))}`\n"
             f"⏳ File Loading: `{conf.get('file_load_sec', 10)}s` (`{'Wait' if conf.get('file_load_wait') else 'Live'}`)\n"
             f"🛡 Strict Ad: `{'ON' if conf.get('strict_ad', True) else 'OFF'}` | 🔞 Blur: `{conf.get('blur_sec', 20)}s`\n"
             f"🤖 Uptime Robot (30s): `{UPTIME_STATS['last_status']}` (`{UPTIME_STATS['pings']}` pings)\n"
@@ -1724,7 +1775,6 @@ async def cmd_stats(c, m):
         )
     except Exception as e:
         await m.reply(f"❌ Stats Error: `{e}`")
-
 SIMPLE_CONF = {
     "name": ("site_name", "str", "/name Moviee Link"),
     "setnotice": ("marquee_text", "str", "/setnotice নতুন মুভি পেতে চ্যানেলে জয়েন করুন"),
