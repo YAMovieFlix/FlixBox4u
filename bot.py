@@ -308,7 +308,7 @@ async def get_config(use_cache=True):
             "_id": "settings", "ref_coin": 10, "ref_on": True, "auto_del_time": 0,
             "autodel_text": "⏳ ফাইলটি নির্দিষ্ট সময় পর অটো ডিলিট হয়ে যাবে।",
             "frotect": False, "frotect_media": False, "frotect_adult": False,
-            "ads_on": True, "direk_wait": [5], "prem_vid_wait": 10, "task_wait_sec": 10, "monetag_wait": 4,
+            "ads_on": True, "ad_browser": "inapp", "direk_wait": [5], "prem_vid_wait": 10, "task_wait_sec": 10, "monetag_wait": 4,
             "strict_ad": True, "blur_sec": 20, "brand_name": "",
             "file_load_sec": 10, "file_load_wait": False,
             "prstep": 1, "regstep": 1, "task_step": 1,
