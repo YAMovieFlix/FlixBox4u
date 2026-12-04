@@ -6971,6 +6971,7 @@ async function hydrateAppFast(){
       renderFeed();
       renderFavs();
     }
+    if(d.ad_browser)adConfig.ad_browser=d.ad_browser;
     if(d.user){
       userState=d.user;
       applyUserStateUI();
