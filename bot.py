@@ -7457,11 +7457,12 @@ function isFileLocallyUnlocked(btnKey){
 }
 
 let pendingUnlockData=null, curAdToken=null, activeAdIv=null, activeAdCleanupList=[], activeAdCancelCb=null;
-
 function closeInAppAdBrowser(){
-  const box=document.getElementById('inapp-ad-ov'), fr=document.getElementById('inapp-ad-frame'), ld=document.getElementById('inapp-ad-loader');
+  const box=document.getElementById('inapp-ad-ov'), fr=document.getElementById('inapp-ad-frame'), ld=document.getElementById('inapp-ad-loader'), u=document.getElementById('inapp-ad-url'), t=document.getElementById('inapp-ad-ttl');
   if(box)box.style.display='none';
   if(fr){fr.onload=null;fr.src='about:blank';}
+  if(u)u.innerText='';
+  if(t)t.innerText=T('adBrowser');
   if(ld)ld.style.display='flex';
 }
 function cleanupAdWatchers(){
@@ -7570,11 +7571,27 @@ async function directStepWait(){
   runAdTimer(null,pendingUnlockData.waitT||5,async()=>{await completeUnlockStep('direct');},()=>{if(pendingUnlockData)renderUnlockStepModal();});
 }
 
+function openAdExternalBrowser(url, mode){
+  if(tg && tg.openLink){
+    if(mode==='chrome'){
+      try{tg.openLink(url,{try_browser:'chrome'});return true;}catch(e){}
+    }
+    try{tg.openLink(url);return true;}catch(e){}
+  }
+  try{
+    const w=window.open(url,'_blank');
+    return w!==null;
+  }catch(e){return false;}
+}
+
 function runAdTimer(link,sec,onDone,onCancel,adMeta){
   cleanupAdWatchers();
   activeAdCancelCb=onCancel||null;
+  const brMode=adConfig.ad_browser||'inapp';
+  const useInApp=(brMode==='inapp');
   const ov=document.getElementById('ad-modal'), tm=document.getElementById('ad-timer'), st=document.getElementById('ad-status-msg'), retryBtn=document.getElementById('ad-retry-btn'), btn=document.getElementById('ad-action-btn'),
-        inappOv=document.getElementById('inapp-ad-ov'), inappBack=document.getElementById('inapp-ad-back'), inappBadge=document.getElementById('inapp-ad-badge'), inappLoader=document.getElementById('inapp-ad-loader'), inappFrame=document.getElementById('inapp-ad-frame');
+        inappOv=document.getElementById('inapp-ad-ov'), inappBack=document.getElementById('inapp-ad-back'), inappBadge=document.getElementById('inapp-ad-badge'), inappLoader=document.getElementById('inapp-ad-loader'), inappFrame=document.getElementById('inapp-ad-frame'),
+        inappTtl=document.getElementById('inapp-ad-ttl'), inappUrl=document.getElementById('inapp-ad-url');
 
   ov.style.display='flex'; btn.style.display='none'; retryBtn.style.display='none';
   st.style.color='#64748b'; st.innerText=T('adMsg'); tm.style.color='#e11d48'; tm.innerText=sec;
@@ -7618,17 +7635,27 @@ function runAdTimer(link,sec,onDone,onCancel,adMeta){
   }
 
   if(link){
-    inappBadge.innerText='⏳ '+sec+'s';
-    inappBadge.style.background='linear-gradient(90deg,#f59e0b,#ef4444)';
-    inappLoader.style.display='flex';
-    inappFrame.onload=()=>{inappLoader.style.display='none';};
-    const ldTimer=setTimeout(()=>{inappLoader.style.display='none';},2000);
-    inappFrame.src=link; inappOv.style.display='flex'; inappBack.onclick=handleEarlyBack;
-    activeAdCleanupList.push(()=>{clearTimeout(ldTimer);inappBack.onclick=null;});
-    if(tg?.BackButton){
-      try{tg.BackButton.show();tg.BackButton.onClick(handleEarlyBack);activeAdCleanupList.push(()=>{try{tg.BackButton.offClick(handleEarlyBack);tg.BackButton.hide();}catch(e){}});}catch(e){}
+    if(useInApp){
+      try{if(inappTtl)inappTtl.innerText='🔒 '+(new URL(link).hostname);}catch(e){if(inappTtl)inappTtl.innerText=T('adBrowser');}
+      if(inappUrl)inappUrl.innerText=link;
+      inappBadge.innerText='⏳ '+sec+'s';
+      inappBadge.style.background='linear-gradient(90deg,#f59e0b,#ef4444)';
+      inappLoader.style.display='flex';
+      inappFrame.onload=()=>{inappLoader.style.display='none';};
+      const ldTimer=setTimeout(()=>{inappLoader.style.display='none';},2000);
+      inappFrame.src=link; inappOv.style.display='flex'; inappBack.onclick=handleEarlyBack;
+      activeAdCleanupList.push(()=>{clearTimeout(ldTimer);inappBack.onclick=null;});
+      if(tg?.BackButton){
+        try{tg.BackButton.show();tg.BackButton.onClick(handleEarlyBack);activeAdCleanupList.push(()=>{try{tg.BackButton.offClick(handleEarlyBack);tg.BackButton.hide();}catch(e){}});}catch(e){}
+      } else {
+        try{history.pushState({inappAd:1},'');const onPop=()=>{handleEarlyBack();};window.addEventListener('popstate',onPop);activeAdCleanupList.push(()=>window.removeEventListener('popstate',onPop));}catch(e){}
+      }
     } else {
-      try{history.pushState({inappAd:1},'');const onPop=()=>{handleEarlyBack();};window.addEventListener('popstate',onPop);activeAdCleanupList.push(()=>window.removeEventListener('popstate',onPop));}catch(e){}
+      const opened=openAdExternalBrowser(link,brMode);
+      if(!opened && adConfig.strict_ad){
+        pauseEarly('⚠️ পপ-আপ ব্লক হয়েছে! নিচের বাটনে ক্লিক করে আবার অ্যাড খুলুন।');
+        return;
+      }
     }
   }
   if(adConfig.strict_ad && link){
@@ -7642,6 +7669,13 @@ function runAdTimer(link,sec,onDone,onCancel,adMeta){
       tg.onEvent('deactivated',markLeft); tg.onEvent('activated',checkReturnNow);
       activeAdCleanupList.push(()=>{try{tg.offEvent('deactivated',markLeft);}catch(e){}},()=>{try{tg.offEvent('activated',checkReturnNow);}catch(e){}});
     }
+    if(!useInApp){
+      const onBlur=()=>markLeft();
+      const onFocus=()=>checkReturnNow();
+      window.addEventListener('blur',onBlur);
+      window.addEventListener('focus',onFocus);
+      activeAdCleanupList.push(()=>window.removeEventListener('blur',onBlur),()=>window.removeEventListener('focus',onFocus));
+    }
   }
   activeAdIv=setInterval(()=>{
     if(paused||completed)return;
@@ -7651,11 +7685,10 @@ function runAdTimer(link,sec,onDone,onCancel,adMeta){
       else if(leftPage){checkReturnNow();if(paused||completed)return;}
     }
     const el=(Date.now()-startTs)/1000, rem=Math.max(0,Math.ceil(sec-el));
-    tm.innerText=rem; if(link)inappBadge.innerText=rem>0?('⏳ '+rem+'s'):'✅ 0s';
+    tm.innerText=rem; if(link&&useInApp)inappBadge.innerText=rem>0?('⏳ '+rem+'s'):'✅ 0s';
     if(el>=sec)finishTimer();
   },200);
 }
-
 function likeCurrent(){if(!curFile.likes)curFile.likes=[];if(!curFile.likes.includes(userId)){curFile.likes.push(userId);document.getElementById('det-likes').innerText=curFile.likes.length;document.getElementById('btn-like').innerText='❤️ '+T('liked');fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'like',uid:userId,file_id:curFile._id})});}}
 async function saveCurrent(){
   const fid=curFile._id;
