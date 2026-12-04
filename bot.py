@@ -8315,6 +8315,7 @@ async def main_bot():
             BotCommand("deletelanguage", "ভাষা ডিলিট (Admin)"),
             BotCommand("setrecgroup", "Recommendation গ্রুপ সেট (Admin)"),
             BotCommand("delrecgroup", "Recommendation গ্রুপ রিমুভ (Admin)"),
+            BotCommand("brouser", "অ্যাড ব্রাউজার সিলেক্ট (Admin)"),
             BotCommand("strictad", "অ্যাড শেষ না হলে বাতিল (Admin)"),
             BotCommand("regwait", "রেগুলার অ্যাডের সময় সেকেন্ড (Admin)"),
             BotCommand("prparadd", "প্রিমিয়াম অ্যাডের সময় সেকেন্ড (Admin)"),
