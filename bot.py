@@ -2071,6 +2071,12 @@ async def _set_menu_btn_bg(client, uid, live_url):
     except:
         pass
 
+async def _bg_user_set(uid, fields):
+    try:
+        await users_col.update_one({"_id": uid}, {"$set": fields})
+    except:
+        pass
+
 @app.on_message(filters.command("start", case_sensitive=False) & filters.private & unique_msg)
 async def start_cmd(client, message):
     try:
@@ -2134,7 +2140,7 @@ async def start_cmd(client, message):
             user = {"_id": uid, "pending_file": None}
             asyncio.create_task(_register_new_user_bg(client, uid, full, ref_by, config))
         else:
-            asyncio.create_task(users_col.update_one({"_id": uid}, {"$set": {"name": full}}))
+            asyncio.create_task(_bg_user_set(uid, {"name": full}))
 
         async def _chk_ch(ch):
             now_t = time.time()
@@ -2170,7 +2176,7 @@ async def start_cmd(client, message):
         pf_val = pf or user.get("pending_file")
         if pf_val:
             if user.get("pending_file"):
-                asyncio.create_task(users_col.update_one({"_id": uid}, {"$set": {"pending_file": None}}))
+                asyncio.create_task(_bg_user_set(uid, {"pending_file": None}))
             if not load_msg and load_sec > 0:
                 load_msg = await send_initial_loading_msg(client, uid, total_sec=load_sec)
             done_event = asyncio.Event()
@@ -2239,7 +2245,6 @@ async def start_cmd(client, message):
         print("Start Error:", e, flush=True); traceback.print_exc()
         try: await message.reply(f"⚠️ Start Error: `{e}`")
         except: pass
-
 @app.on_callback_query(filters.regex("check_join") & unique_cb)
 async def check_join_cb(c, q):
     await get_db()
