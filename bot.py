@@ -6238,7 +6238,9 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 .inapp-ad-ov{display:none;position:fixed;inset:0;z-index:10050;background:#0f172a;flex-direction:column}
 .inapp-ad-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;background:#1e293b;color:#fff;border-bottom:1px solid rgba(255,255,255,.12);flex-shrink:0}
 .inapp-back-btn{background:rgba(255,255,255,.14);color:#fff;border:1px solid rgba(255,255,255,.22);padding:6px 12px;border-radius:10px;font-size:13px;font-weight:700;cursor:pointer}
-.inapp-ad-ttl{font-size:13px;font-weight:700;color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inapp-ad-urlbox{flex:1;min-width:0;background:rgba(15,23,42,.85);border:1px solid rgba(255,255,255,.16);border-radius:14px;padding:5px 10px;display:flex;flex-direction:column;justify-content:center}
+.inapp-ad-ttl{font-size:11.5px;font-weight:700;color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inapp-ad-url{font-size:10.5px;color:#38bdf8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:monospace}
 .inapp-ad-badge{background:linear-gradient(90deg,#f59e0b,#ef4444);color:#fff;padding:5px 11px;border-radius:14px;font-size:12px;font-weight:800;white-space:nowrap}
 .inapp-ad-body{position:relative;flex:1;width:100%;height:100%;background:#fff;overflow:hidden}
 .inapp-ad-loader{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#cbd5e1;font-size:13.5px;font-weight:600;z-index:2;pointer-events:none}
