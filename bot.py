@@ -6330,7 +6330,10 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 <div id="inapp-ad-ov" class="inapp-ad-ov">
   <div class="inapp-ad-hdr">
     <button type="button" id="inapp-ad-back" class="inapp-back-btn">❮ Back</button>
-    <div class="inapp-ad-ttl" id="inapp-ad-ttl">🔒 WebApp Ad Browser</div>
+    <div class="inapp-ad-urlbox">
+      <div class="inapp-ad-ttl" id="inapp-ad-ttl">🔒 WebApp Ad Browser</div>
+      <div class="inapp-ad-url" id="inapp-ad-url"></div>
+    </div>
     <div id="inapp-ad-badge" class="inapp-ad-badge">⏳ 5s</div>
   </div>
   <div class="inapp-ad-body">
