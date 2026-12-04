@@ -60,6 +60,7 @@ WEB_URL = detect_web_url()
 DEFAULT_ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "Sudo_king")
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "FlixBox4uBot")
 DEFAULT_ZONE_ID = os.environ.get("MONETAG_ZONE_ID", "").strip()
+EXTRA_UPTIME_URLS = [u.strip().rstrip("/") for u in os.environ.get("UPTIME_URLS", "").split(",") if u.strip()]
 
 # ==========================================
 # 2. DATABASE & MULTI-MONGO (NewBot Preserved)
@@ -72,8 +73,9 @@ db_client, db = None, None
 users_col, files_col, cats_col, langs_col, tasks_col, titles_col = None, None, None, None, None, None
 pkgs_col, links_col, config_col, channels_col, coupons_col, mongos_col = None, None, None, None, None, None
 auto_channels_col, promotions_col, zone_ids_col, upcoming_col = None, None, None, None
-posters_col, short_links_col, tutorials_col = None, None, None
-sync_db = MongoClient(MONGO_URI, serverSelectionTimeoutMS=8000)["NewBot"]
+posters_col, short_links_col, tutorials_col, requests_col = None, None, None, None
+sync_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=8000, connectTimeoutMS=6000, socketTimeoutMS=10000, maxPoolSize=50)
+sync_db = sync_client["NewBot"]
 
 POSTER_CACHE = {}
 BRANDED_POSTER_CACHE = {}
@@ -90,9 +92,10 @@ TARGET_DB_CACHE = {"idx": 0, "ts": 0}
 GROUP_SEARCH_CACHE = {"items": None, "ts": 0, "ver": -1.0}
 HOME_DATA_CACHE = {"data": None, "ts": 0, "ver": 0}
 SHELL_DATA_CACHE = {"data": None, "ts": 0, "ver": 0}
+USER_AVATAR_CACHE = {}
 AD_TOKENS = {}
 AD_TOKENS_LOCK = threading.Lock()
-WEB_POOL = ThreadPoolExecutor(max_workers=16)
+WEB_POOL = ThreadPoolExecutor(max_workers=24)
 TUTORIAL_DL_LOCK = threading.Lock()
 HOME_CACHE_LOCK = threading.Lock()
 _TG_HTTP_LOCAL = threading.local()
@@ -100,6 +103,9 @@ NON_VIDEO_FILE_IDS = set()
 FILE_DB_IDX_CACHE = {}
 INDEXES_CREATED = False
 bg_task_ref = None
+LAST_SAVED_WEB_URL = {"url": ""}
+SERVER_START_TS = time.time()
+UPTIME_STATS = {"pings": 0, "ok": 0, "fail": 0, "last_ts": 0, "last_status": "Starting", "last_ms": 0}
 
 def get_tg_http():
     sess = getattr(_TG_HTTP_LOCAL, "session", None)
@@ -183,6 +189,9 @@ def format_cats_str(cats):
     cleaned = [str(c).strip() for c in (cats or []) if str(c).strip() and str(c).strip() != "All"]
     return ", ".join(cleaned) if cleaned else "All"
 
+def is_doc_adult(doc):
+    return any("18" in c for c in get_doc_categories(doc))
+
 def get_doc_all_languages(doc):
     if not doc: return []
     langs = []
@@ -199,10 +208,31 @@ def get_doc_all_languages(doc):
                 _add(q.get("lang"))
     return langs
 
+def extract_year_int(doc):
+    y = str(doc.get("year") or "").strip()
+    m = re.search(r"(\d{4})", y)
+    if m:
+        return int(m.group(1))
+    t = str(doc.get("title") or "")
+    m2 = re.search(r"\((\d{4})\)\s*$", t) or re.search(r"\b(19\d{2}|20\d{2})\b", t)
+    if m2:
+        return int(m2.group(1))
+    return 0
+
+def sort_files_year_title(files_list):
+    return sorted(
+        files_list,
+        key=lambda d: (
+            -extract_year_int(d),
+            str(d.get("name") or d.get("title") or "").strip().lower(),
+            str(d.get("title") or "").strip().lower()
+        )
+    )
+
 @web.before_request
 def capture_live_host():
     try:
-        if request.path.startswith("/poster/") or request.path in ("/tutorial_video", "/site_logo", "/api/welcome_audio"):
+        if request.path.startswith("/poster/") or request.path in ("/tutorial_video", "/site_logo", "/api/welcome_audio", "/ping", "/health", "/uptime"):
             return
         host = request.headers.get("X-Forwarded-Host") or request.host
         if host and "127.0.0.1" not in host and "localhost" not in host:
@@ -212,7 +242,9 @@ def capture_live_host():
             global WEB_URL
             if live != WEB_URL:
                 WEB_URL = live
-                sync_db["config"].update_one({"_id": "settings"}, {"$set": {"auto_web_url": live}}, upsert=True)
+            if LAST_SAVED_WEB_URL["url"] != live:
+                LAST_SAVED_WEB_URL["url"] = live
+                WEB_POOL.submit(lambda l: sync_db["config"].update_one({"_id": "settings"}, {"$set": {"auto_web_url": l}}, upsert=True), live)
     except: pass
 
 @web.after_request
@@ -244,20 +276,24 @@ async def ensure_db_indexes():
         await db["pending_deletes"].create_index("delete_at")
         await auto_channels_col.create_index("chat_id")
         await files_col.create_index([("type", 1), ("_id", -1)])
+        await files_col.create_index([("year", -1), ("name", 1)])
+        await upcoming_col.create_index([("scheduled", 1), ("published", 1), ("publish_at", 1)])
+        await requests_col.create_index([("created_at", -1)])
     except: pass
 
 async def get_db():
     global db_client, db, users_col, files_col, cats_col, langs_col, pkgs_col, links_col, config_col
     global channels_col, coupons_col, mongos_col, tasks_col, titles_col, auto_channels_col, promotions_col, zone_ids_col, upcoming_col
-    global posters_col, short_links_col, tutorials_col
+    global posters_col, short_links_col, tutorials_col, requests_col
     if db_client is None:
-        db_client = AsyncIOMotorClient(MONGO_URI, serverSelectionTimeoutMS=8000); db = db_client["NewBot"]
+        db_client = AsyncIOMotorClient(MONGO_URI, serverSelectionTimeoutMS=8000, connectTimeoutMS=6000, maxPoolSize=50); db = db_client["NewBot"]
         users_col, files_col, cats_col, langs_col = db["users"], db["files"], db["categories"], db["languages"]
         pkgs_col, links_col, config_col = db["packages"], db["ad_links"], db["config"]
         channels_col, coupons_col, mongos_col = db["channels"], db["coupons"], db["mongos"]
         tasks_col, titles_col = db["custom_tasks"], db["auto_titles"]
         auto_channels_col, promotions_col, zone_ids_col, upcoming_col = db["auto_channels"], db["promotions"], db["zone_ids"], db["upcoming"]
         posters_col, short_links_col, tutorials_col = db["posters"], db["short_links"], db["tutorials"]
+        requests_col = db["movie_requests"]
         asyncio.create_task(ensure_db_indexes())
     return db
 
@@ -270,7 +306,8 @@ async def get_config(use_cache=True):
     if not conf:
         conf = {
             "_id": "settings", "ref_coin": 10, "ref_on": True, "auto_del_time": 0,
-            "autodel_text": "⏳ ফাইলটি নির্দিষ্ট সময় পর অটো ডিলিট হয়ে যাবে।", "frotect": False,
+            "autodel_text": "⏳ ফাইলটি নির্দিষ্ট সময় পর অটো ডিলিট হয়ে যাবে।",
+            "frotect": False, "frotect_media": False, "frotect_adult": False,
             "ads_on": True, "direk_wait": [5], "prem_vid_wait": 10, "task_wait_sec": 10, "monetag_wait": 4,
             "strict_ad": True, "blur_sec": 20, "brand_name": "",
             "file_load_sec": 10, "file_load_wait": False,
@@ -331,14 +368,31 @@ def get_expiry_str(expiry_date):
     if sec or not res: res.append(f"{sec} সেকেন্ড/s")
     return " ".join(res)
 
-def send_tg_api_fallback(chat_id, text):
+def send_tg_api_fallback(chat_id, text, reply_markup=None, parse_html=False):
+    if BOT_TOKEN:
+        try:
+            payload = {"chat_id": int(chat_id), "text": text}
+            if parse_html:
+                payload["parse_mode"] = "HTML"
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
+            r = get_tg_http().post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload, timeout=8).json()
+            if r.get("ok"):
+                return True
+            if parse_html:
+                payload.pop("parse_mode", None)
+                r2 = get_tg_http().post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload, timeout=8).json()
+                if r2.get("ok"):
+                    return True
+        except Exception as e:
+            print("HTTP fallback send error:", e, flush=True)
     try:
         if getattr(app, "is_connected", False):
-            asyncio.run_coroutine_threadsafe(app.send_message(chat_id, text), loop); return
-    except: pass
-    if BOT_TOKEN:
-        try: get_tg_http().post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}, timeout=5)
-        except: pass
+            asyncio.run_coroutine_threadsafe(app.send_message(int(chat_id), text), loop)
+            return True
+    except Exception as e:
+        print("Pyrogram fallback send error:", e, flush=True)
+    return False
 
 def send_tg_tutorial_sync(chat_id, vid, title="Tutorial Video"):
     if not vid:
@@ -363,10 +417,69 @@ def send_tg_tutorial_sync(chat_id, vid, title="Tutorial Video"):
         except: pass
     return False
 
-def keep_alive():
-    while True:
-        try: time.sleep(60); requests.get(WEB_URL, timeout=10)
+def fetch_tg_user_avatar_bytes_sync(uid):
+    now = time.time()
+    cached = USER_AVATAR_CACHE.get(uid)
+    if cached and (now - cached[2]) < 3600:
+        return cached[0], cached[1]
+    try:
+        u = sync_db["users"].find_one({"_id": uid}, {"photo_url": 1}) or {}
+        purl = u.get("photo_url") or ""
+        if purl.startswith("http"):
+            r = get_tg_http().get(purl, timeout=5)
+            ct = r.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
+            if r.status_code == 200 and r.content and ct.startswith("image/"):
+                if len(USER_AVATAR_CACHE) > 2000: USER_AVATAR_CACHE.clear()
+                USER_AVATAR_CACHE[uid] = (r.content, ct, now)
+                return r.content, ct
+    except: pass
+    if BOT_TOKEN:
+        try:
+            sess = get_tg_http()
+            ph = sess.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getUserProfilePhotos", params={"user_id": uid, "limit": 1}, timeout=5).json()
+            photos = ph.get("result", {}).get("photos") or []
+            if photos and photos[0]:
+                fid = photos[0][0]["file_id"]
+                raw = _bot_api_download_sync(fid)
+                if raw:
+                    if len(USER_AVATAR_CACHE) > 2000: USER_AVATAR_CACHE.clear()
+                    USER_AVATAR_CACHE[uid] = (raw, "image/jpeg", now)
+                    return raw, "image/jpeg"
         except: pass
+    return None, None
+
+def keep_alive():
+    time.sleep(5)
+    port = int(os.environ.get("PORT", 8080))
+    sess = requests.Session()
+    while True:
+        t0 = time.time()
+        ok_flag = False
+        try:
+            r_loc = sess.get(f"http://127.0.0.1:{port}/ping", timeout=8)
+            ok_flag = (r_loc.status_code == 200)
+        except:
+            ok_flag = False
+        try:
+            ext = get_live_web_url()
+            if ext and ext.startswith("http") and "127.0.0.1" not in ext and "localhost" not in ext:
+                r_ext = sess.get(f"{ext}/ping", timeout=10)
+                if r_ext.status_code == 200:
+                    ok_flag = True
+        except: pass
+        for eu in EXTRA_UPTIME_URLS:
+            try: sess.get(f"{eu}/ping", timeout=8)
+            except: pass
+        UPTIME_STATS["pings"] += 1
+        if ok_flag:
+            UPTIME_STATS["ok"] += 1
+            UPTIME_STATS["last_status"] = "Online ✅"
+        else:
+            UPTIME_STATS["fail"] += 1
+            UPTIME_STATS["last_status"] = "Retry ⚠️"
+        UPTIME_STATS["last_ts"] = time.time()
+        UPTIME_STATS["last_ms"] = int((time.time() - t0) * 1000)
+        time.sleep(30)
 
 async_mongo_clients, sync_mongo_clients = {}, {}
 
@@ -379,7 +492,7 @@ async def get_extra_dbs_async():
         ASYNC_URI_CACHE["ts"] = now
     for uri in ASYNC_URI_CACHE["uris"]:
         if uri not in async_mongo_clients:
-            try: async_mongo_clients[uri] = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=2500)["NewBot"]
+            try: async_mongo_clients[uri] = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=2500, maxPoolSize=30)["NewBot"]
             except: continue
         dbs.append(async_mongo_clients[uri])
     return dbs
@@ -393,7 +506,7 @@ def get_extra_dbs_sync():
             EXTRA_URI_CACHE["ts"] = now
         for uri in EXTRA_URI_CACHE["uris"]:
             if uri not in sync_mongo_clients:
-                try: sync_mongo_clients[uri] = MongoClient(uri, serverSelectionTimeoutMS=2500)["NewBot"]
+                try: sync_mongo_clients[uri] = MongoClient(uri, serverSelectionTimeoutMS=2500, maxPoolSize=30)["NewBot"]
                 except: continue
             dbs.append(sync_mongo_clients[uri])
     except: pass
@@ -1065,7 +1178,7 @@ async def notify_new_post(client, file_doc, config):
             print(f"notify_new_post auto_channel ({ch.get('chat_id')}) error: {e}", flush=True)
 
 # ==========================================
-# 3. BACKGROUND TASKS
+# 3. BACKGROUND TASKS (INCLUDING SCHEDULED UPCOMING AUTO-PUBLISH)
 # ==========================================
 async def background_tasks():
     last_av, last_ap, last_cp = time.time(), time.time(), time.time()
@@ -1078,6 +1191,51 @@ async def background_tasks():
             config = await get_config()
             live_url = get_live_web_url(config)
             bname = config.get("brand_name", "")
+
+            async for upc in upcoming_col.find({"scheduled": True, "published": {"$ne": True}, "publish_at": {"$lte": now}}):
+                try:
+                    tdb = await pick_least_used_db_async()
+                    new_id = upc.get("target_id") or ''.join(random.choices(string.ascii_letters + string.digits, k=8))
+                    thumb_url = upc.get("thumb_url") or ""
+                    if upc.get("poster_b64"):
+                        thumb_url = await save_poster_to_mongo(tdb, new_id, upc["poster_b64"], upc.get("poster_mime", "image/jpeg"), live_url)
+                    cats_list = [x for x in upc.get("categories", []) if x and x != "All"]
+                    cat_str = ", ".join(cats_list) if cats_list else upc.get("category", "All")
+                    f_doc = {
+                        "_id": new_id,
+                        "type": upc.get("content_type", "movie"),
+                        "title": upc.get("title", ""),
+                        "name": upc.get("name", upc.get("title", "")),
+                        "year": upc.get("year", ""),
+                        "category": cat_str,
+                        "categories": cats_list or ([cat_str] if cat_str != "All" else ["All"]),
+                        "language": upc.get("language", ""),
+                        "is_premium": bool(upc.get("is_premium", False)),
+                        "thumb_url": thumb_url,
+                        "tg_thumb_id": upc.get("tg_thumb_id"),
+                        "pinned": False,
+                        "ratings": [],
+                        "created_at": datetime.utcnow().isoformat() + "Z",
+                        "views": 0,
+                        "likes": [],
+                        "comments": []
+                    }
+                    if f_doc["type"] == "series":
+                        f_doc["file_id"] = None
+                        f_doc["seasons"] = upc.get("seasons", [])
+                    else:
+                        qs = upc.get("qualities", [])
+                        f_doc["qualities"] = qs
+                        f_doc["file_id"] = qs[0]["file_id"] if qs else upc.get("file_id")
+                    await tdb["files"].insert_one(f_doc)
+                    await upcoming_col.delete_one({"_id": upc["_id"]})
+                    invalidate_home_cache()
+                    asyncio.create_task(notify_new_post(app, f_doc, config))
+                    try:
+                        await app.send_message(ADMIN_ID, f"🚀 **Scheduled Auto-Post Published!**\n🎬 **{f_doc['title']}** [`{new_id}`]\n🕒 সময়মতো সাইট ও চ্যানেলে অটো আপলোড হয়েছে!")
+                    except: pass
+                except Exception as ue:
+                    print("Scheduled Upcoming Auto-Publish Error:", ue, flush=True)
 
             async for pd in db["pending_deletes"].find({"delete_at": {"$lte": now}}):
                 try:
@@ -1362,6 +1520,16 @@ async def _finish_loading_msg(client, uid, load_msg, countdown_task, done_event,
     except:
         pass
 
+def get_file_protect_flag(config, file_doc=None):
+    is_adult = is_doc_adult(file_doc) if file_doc else False
+    if is_adult:
+        if "frotect_adult" in config:
+            return bool(config["frotect_adult"])
+        return bool(config.get("frotect", False))
+    if "frotect_media" in config:
+        return bool(config["frotect_media"])
+    return bool(config.get("frotect", False))
+
 async def deliver_cached_file(client, uid, f_id_send, title, config, file_doc=None):
     try:
         dt = config.get("auto_del_time", 0)
@@ -1377,18 +1545,19 @@ async def deliver_cached_file(client, uid, f_id_send, title, config, file_doc=No
                 cap += f"\n⚠️ {warn_txt}"
                 cap_html += f"\n⚠️ {html.escape(str(warn_txt))}"
 
+        protect = get_file_protect_flag(config, file_doc)
         sent_msg_id = None
         is_non_vid = (f_id_send in NON_VIDEO_FILE_IDS) or (file_doc and f_id_send in (file_doc.get("non_video_fids") or []))
 
         if file_doc and BOT_TOKEN and not is_non_vid:
             sent_msg_id = await asyncio.to_thread(
-                send_video_with_cover_sync, uid, f_id_send, cap_html, config.get("frotect", False), file_doc, config.get("brand_name", "")
+                send_video_with_cover_sync, uid, f_id_send, cap_html, protect, file_doc, config.get("brand_name", "")
             )
             is_non_vid = (f_id_send in NON_VIDEO_FILE_IDS)
 
         if not sent_msg_id and is_non_vid and BOT_TOKEN:
             sent_msg_id = await asyncio.to_thread(
-                send_document_fast_sync, uid, f_id_send, cap_html, config.get("frotect", False)
+                send_document_fast_sync, uid, f_id_send, cap_html, protect
             )
 
         if not sent_msg_id:
@@ -1396,7 +1565,7 @@ async def deliver_cached_file(client, uid, f_id_send, title, config, file_doc=No
                 chat_id=uid,
                 file_id=f_id_send,
                 caption=cap,
-                protect_content=config.get("frotect", False)
+                protect_content=protect
             )
             sent_msg_id = sm.id
 
@@ -1408,7 +1577,7 @@ async def deliver_cached_file(client, uid, f_id_send, title, config, file_doc=No
         return False
 
 # ==========================================
-# 5. BOT COMMANDS (START + STATS + LOADTIME + SIMPLE CONFIG + STRICT AD + BLUR + BRAND + TUTORIALS)
+# 5. BOT COMMANDS (START + STATS + UPTIME + PROTECT SPLIT + STRICT AD + BLUR + BRAND + TUTORIALS)
 # ==========================================
 @app.on_message(filters.command("cancel", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_cancel(c, m): admin_steps.pop(m.from_user.id, None); await m.reply("✅ প্রসেস বাতিল করা হয়েছে!")
@@ -1416,12 +1585,26 @@ async def cmd_cancel(c, m): admin_steps.pop(m.from_user.id, None); await m.reply
 @app.on_message(filters.command("myid", case_sensitive=False) & unique_msg)
 async def cmd_myid(c, m): await m.reply(f"✅ বট কাজ করছে!\n🆔 আইডি: `{m.from_user.id}`")
 
+@app.on_message(filters.command("uptime", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
+async def cmd_uptime(c, m):
+    up_sec = int(time.time() - SERVER_START_TS)
+    d, r = divmod(up_sec, 86400); h, r = divmod(r, 3600); mn, sc = divmod(r, 60)
+    last_ago = int(time.time() - UPTIME_STATS["last_ts"]) if UPTIME_STATS["last_ts"] else 0
+    await m.reply(
+        f"🤖 **30s Auto Uptime Robot Status:**\n\n"
+        f"🟢 Status: **{UPTIME_STATS['last_status']}**\n"
+        f"⏱ Server Uptime: `{d}d {h}h {mn}m {sc}s`\n"
+        f"📡 Total 30s Pings: `{UPTIME_STATS['pings']}` (✅ `{UPTIME_STATS['ok']}` | ⚠️ `{UPTIME_STATS['fail']}`)\n"
+        f"⚡ Last Ping: `{last_ago}s ago` (`{UPTIME_STATS['last_ms']} ms`)\n"
+        f"🌐 Monitor URL: `{get_live_web_url()}/ping`"
+    )
+
 @app.on_message(filters.command("cmd", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_list(c, m):
     part1 = """🛠 **সকল কমান্ড ও ব্যবহারের উদাহরণ (পর্ব ১/২):**
 💡 _কমান্ডে ক্লিক করলে সরাসরি বটে রান হবে, আর কোড বক্সে ক্লিক করলে কপি হবে!_
 
-🎬 **Movies, Series, Brand & 18+ Blur:**
+🎬 **Movies, Series, Scheduled Upcoming, Protect & Brand:**
 • /movies — নতুন মুভি এড (আনলিমিটেড ক্যাটাগরি + ডুপ্লিকেট চেক)
   কপি: `/movies NAME RRR 2024`
 • /editemovies — মুভি এডিট (কপি: `/editemovies RRR`)
@@ -1430,12 +1613,17 @@ async def cmd_list(c, m):
   কপি: `/addseries Bachelor Point 2026`
 • /editeseries — সিরিজ এডিট (কপি: `/editeseries Bachelor Point`)
 • /deleteseries — সিরিজ ডিলিট লিস্ট
-• /addupcoming — আপকামিং শিডিউল এড (কপি: `/addupcoming Pushpa 3 | আজ রাত ৮টা`)
+• /addupcoming — আপকামিং শিডিউল বা **ডেট অনুযায়ী অটো-পোস্ট মুভি/সিরিজ** এড
+  কপি: `/addupcoming` অথবা `/addupcoming Pushpa 3 | আজ রাত ৮টা`
 • /delupcoming — আপকামিং ডিলিট
+• /frotect — মুভি ও সিরিজ ফরোয়ার্ড প্রোটেক্ট (`on`/`off`)
+  কপি: `/frotect on` (অথবা `/frotectmedia on`)
+• /frotectadult — ১৮+ অ্যাডাল্ট ফরোয়ার্ড প্রোটেক্ট (`on`/`off`)
+  কপি: `/frotectadult on`
 • /setcategory — নতুন ক্যাটাগরি এড (কপি: `/setcategory 18+` অথবা `/setcategory Bangla`)
 • /deletecategory — ক্যাটাগরি ডিলিট
 • /loadtime — ফাইল দেওয়ার আগে লাইভ লোডিং সময় সেট
-  কপি: `/loadtime 15` (অথবা `/loadtime 15 wait` পুরো সময় ওয়েট করতে, বন্ধ করতে `/loadtime 0`)
+  কপি: `/loadtime 15` (অথবা `/loadtime 15 wait`)
 • /blar — ১৮+ পোস্টার ট্যাপ করে দেখার পর কত সেকেন্ডে অটো ব্লার হবে
   কপি: `/blar 20s` (বন্ধ করতে `/blar 0`)
 • /brand — সব পোস্টারের নিচে বাম কোনায় ব্র্যান্ড নাম সেট
@@ -1443,6 +1631,7 @@ async def cmd_list(c, m):
 • /setlanguage — ভাষা এড (কপি: `/setlanguage Bangla`) | /deletelanguage
 • /setrecgroup — Recommendation গ্রুপ (কপি: `/setrecgroup https://t.me/my_group`) | /delrecgroup
 • /search — মুভি/সিরিজ সার্চ (কপি: `/search Pushpa`)
+• /uptime — ৩০ সেকেন্ডের অটো আপটাইম রোবট স্ট্যাটাস
 • /cancel — চলমান প্রসেস বাতিল"""
 
     part2 = """🛠 **সকল কমান্ড ও ব্যবহারের উদাহরণ (পর্ব ২/২):**
@@ -1475,7 +1664,7 @@ async def cmd_list(c, m):
 • /spincoin (কপি: `/spincoin 10-50`) | /spinlimit 5 | /taskcoin 20 | /tasklimit 5
 • /refbonous 20 | /refbonousoff | /usd 100 5 | /bdt 100 50 | /addcred 500 = 7 d | /delcred
 • /addcnl | /delcnl | /vercnl | /delvrcnl | /autochannel | /delautochannel
-• /brodcast | /cnlbdcst | /autodel | /frotect | /addadmin | /mongo | /delmongo | /mongostats | /addfile | /delfile | /delall | /vidtitel | /deltitel | /auto | /auto2 | /promot | /delpromot"""
+• /brodcast | /cnlbdcst | /autodel | /addadmin | /mongo | /delmongo | /mongostats | /addfile | /delfile | /delall | /vidtitel | /deltitel | /auto | /auto2 | /promot | /delpromot"""
 
     kb1 = InlineKeyboardMarkup([
         [InlineKeyboardButton("🎬 /movies", callback_data="cmdrun_movies"), InlineKeyboardButton("📺 /addseries", callback_data="cmdrun_addseries")],
@@ -1484,8 +1673,9 @@ async def cmd_list(c, m):
         [InlineKeyboardButton("📅 /addupcoming", callback_data="cmdrun_addupcoming"), InlineKeyboardButton("❌ /cancel", callback_data="cmdrun_cancel")]
     ])
     kb2 = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📊 /stats", callback_data="cmdrun_stats"), InlineKeyboardButton("🆔 /addzoonid", callback_data="cmdrun_addzoonid")],
-        [InlineKeyboardButton("💎 /Premiumuserlist", callback_data="cmdrun_premiumuserlist"), InlineKeyboardButton("🗄 /mongostats", callback_data="cmdrun_mongostats")]
+        [InlineKeyboardButton("📊 /stats", callback_data="cmdrun_stats"), InlineKeyboardButton("🤖 /uptime", callback_data="cmdrun_uptime")],
+        [InlineKeyboardButton("🆔 /addzoonid", callback_data="cmdrun_addzoonid"), InlineKeyboardButton("💎 /Premiumuserlist", callback_data="cmdrun_premiumuserlist")],
+        [InlineKeyboardButton("🗄 /mongostats", callback_data="cmdrun_mongostats")]
     ])
     await m.reply(part1, reply_markup=kb1)
     await m.reply(part2, reply_markup=kb2)
@@ -1503,7 +1693,7 @@ async def cmdrun_cb(c, q):
         "movies": cmd_movies, "addseries": cmd_addseries, "editemovies": cmd_edit_movies,
         "editeseries": cmd_edit_series, "setcategory": cmd_setcategory, "setlanguage": cmd_setlanguage,
         "addupcoming": cmd_addupcoming, "addzoonid": cmd_addzoonid, "stats": cmd_stats,
-        "premiumuserlist": cmd_premiumuserlist, "mongostats": cmd_legacy_router, "cancel": cmd_cancel
+        "uptime": cmd_uptime, "premiumuserlist": cmd_premiumuserlist, "mongostats": cmd_legacy_router, "cancel": cmd_cancel
     }
     fn = dispatch.get(act)
     if fn: await fn(c, fm)
@@ -1518,13 +1708,17 @@ async def cmd_stats(c, m):
         for d in dbs:
             try: tf += await d["files"].count_documents({})
             except: pass
+        pm = conf.get("frotect_media", conf.get("frotect", False))
+        pa = conf.get("frotect_adult", conf.get("frotect", False))
         await m.reply(
             f"📊 **Bot Statistics:**\n\n"
             f"👥 Total Users: `{tu}`\n🎬 Total Movies/Series: `{tf}`\n"
             f"💎 Premium Users: `{pu}`\n👤 Regular Users: `{max(0, tu - pu)}`\n"
             f"🗄 MongoDBs: `{len(dbs)}`\n"
+            f"🔒 Protect Movie/Series: `{'ON' if pm else 'OFF'}` | 🔞 Protect 18+: `{'ON' if pa else 'OFF'}`\n"
             f"⏳ File Loading: `{conf.get('file_load_sec', 10)}s` (`{'Wait' if conf.get('file_load_wait') else 'Live'}`)\n"
             f"🛡 Strict Ad: `{'ON' if conf.get('strict_ad', True) else 'OFF'}` | 🔞 Blur: `{conf.get('blur_sec', 20)}s`\n"
+            f"🤖 Uptime Robot (30s): `{UPTIME_STATS['last_status']}` (`{UPTIME_STATS['pings']}` pings)\n"
             f"🏷 Brand: `{conf.get('brand_name') or 'None'}`\n"
             f"🌐 Mini App URL: `{live_url}`"
         )
@@ -1578,7 +1772,7 @@ async def cmd_loadtime(c, m):
     mode_txt = "পুরো সময় লোডিং শেষে ফাইল পাঠাবে (Strict Wait)" if strict_w else "ফাইল পাঠানোর সাথে সাথে লাইভ কাউন্টডাউন দেখাবে"
     await m.reply(f"✅ **ফাইল লোডিং সময় সেট হয়েছে:** `{sec}s`\n⚙️ মোড: _{mode_txt}_")
 
-@app.on_message(filters.command(list(SIMPLE_CONF.keys()) + ["delrelocktime", "deltex", "refbonous", "refbonousoff", "frotect", "strictad", "regwait", "blar", "blur", "brand", "delbrand"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
+@app.on_message(filters.command(list(SIMPLE_CONF.keys()) + ["delrelocktime", "deltex", "refbonous", "refbonousoff", "frotect", "frotectmedia", "frotectmovie", "frotectadult", "frotect18", "strictad", "regwait", "blar", "blur", "brand", "delbrand"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_simple_config(c, m):
     await get_db(); parts = m.text.split(None, 1); cmd = parts[0].lstrip("/").lower().split("@")[0]; arg = parts[1].strip() if len(parts) > 1 else ""
     if cmd == "delrelocktime": await config_col.update_one({"_id": "settings"}, {"$set": {"vid_relock_sec": -1, "vid_relock_min": 0}}); invalidate_home_cache(); return await m.reply("✅ Relock Time Disabled (একবার আনলক করলে আর লক হবে না)!")
@@ -1587,9 +1781,18 @@ async def cmd_simple_config(c, m):
     if cmd == "refbonous":
         if not arg or not arg.isdigit(): return await m.reply("❌ **সঠিক নিয়ম ও উদাহরণ:**\n`/refbonous 20`")
         await config_col.update_one({"_id": "settings"}, {"$set": {"ref_coin": int(arg), "ref_on": True}}); invalidate_home_cache(); return await m.reply(f"✅ Refer Bonus Set: `{arg}` Coins")
-    if cmd == "frotect":
-        if arg.lower() not in ["on", "off"]: return await m.reply("❌ **সঠিক নিয়ম ও উদাহরণ:**\n`/frotect on` অথবা `/frotect off`")
-        await config_col.update_one({"_id": "settings"}, {"$set": {"frotect": arg.lower() == "on"}}); invalidate_home_cache(); return await m.reply(f"✅ Protect Content: `{arg.upper()}`")
+    if cmd in ("frotect", "frotectmedia", "frotectmovie"):
+        if arg.lower() not in ["on", "off"]:
+            return await m.reply("❌ **সঠিক নিয়ম ও উদাহরণ (মুভি ও সিরিজের জন্য):**\n`/frotect on` অথবা `/frotect off`")
+        val_b = (arg.lower() == "on")
+        await config_col.update_one({"_id": "settings"}, {"$set": {"frotect_media": val_b, "frotect": val_b}}, upsert=True); invalidate_home_cache()
+        return await m.reply(f"✅ **Movie & Series Protect Content (Forward Off):** `{arg.upper()}`")
+    if cmd in ("frotectadult", "frotect18"):
+        if arg.lower() not in ["on", "off"]:
+            return await m.reply("❌ **সঠিক নিয়ম ও উদাহরণ (১৮+ অ্যাডাল্টের জন্য):**\n`/frotectadult on` অথবা `/frotectadult off`")
+        val_b = (arg.lower() == "on")
+        await config_col.update_one({"_id": "settings"}, {"$set": {"frotect_adult": val_b}}, upsert=True); invalidate_home_cache()
+        return await m.reply(f"✅ **18+ Adult Protect Content (Forward Off):** `{arg.upper()}`")
     if cmd == "strictad":
         if arg.lower() not in ["on", "off"]: return await m.reply("❌ **সঠিক নিয়ম ও উদাহরণ:**\n`/strictad on` (আগে ব্যাক করলে কিছু পাবে না)\n`/strictad off` (বন্ধ করতে)")
         is_on = (arg.lower() == "on")
@@ -1839,11 +2042,11 @@ async def getut_cb(c, q):
     else:
         await c.send_video(q.from_user.id, video=t["video_id"], caption=cap)
 
-async def _register_new_user_bg(client, uid, first_name, ref_by, config):
+async def _register_new_user_bg(client, uid, full_name, ref_by, config):
     try:
         new_u = {
-            "_id": uid, "name": first_name, "balance": 0, "pending_file": None,
-            "premium_until": None, "history": [], "favorites": [], "unlocked_files": {},
+            "_id": uid, "name": full_name, "photo_url": "", "balance": 0, "pending_file": None,
+            "premium_until": None, "history": [], "favorites": [], "search_history": [], "unlocked_files": {},
             "spin_count": 0, "task_count": 0, "last_activity_date": None,
             "custom_tasks_done": [], "daily_viewed": {}
         }
@@ -1873,6 +2076,7 @@ async def start_cmd(client, message):
     try:
         await get_db()
         uid = message.from_user.id
+        full = f"{message.from_user.first_name} {message.from_user.last_name or ''}".strip()
         args = message.text.split()
         ref_by, pf = None, None
         if len(args) > 1:
@@ -1928,7 +2132,9 @@ async def start_cmd(client, message):
 
         if not user:
             user = {"_id": uid, "pending_file": None}
-            asyncio.create_task(_register_new_user_bg(client, uid, message.from_user.first_name, ref_by, config))
+            asyncio.create_task(_register_new_user_bg(client, uid, full, ref_by, config))
+        else:
+            asyncio.create_task(users_col.update_one({"_id": uid}, {"$set": {"name": full}}))
 
         async def _chk_ch(ch):
             now_t = time.time()
@@ -2013,7 +2219,6 @@ async def start_cmd(client, message):
 
         asyncio.create_task(_set_menu_btn_bg(client, uid, live_url))
 
-        full = f"{message.from_user.first_name} {message.from_user.last_name or ''}".strip()
         sn = config.get("site_name", "Moviee Link")
         txt = f"👋 **হ্যালো {full}!**\n\n🎬 উপরের টিউটোরিয়াল ভিডিওটি অন্তত একবার দেখে নিন (অথবা /tutorial লিখুন)\n\n🍿 এখানে পাবেন **নিত্য নতুন মুভি ও সিরিজ** কালেকশন — নিচের Watch Now বাটনে ক্লিক করো!"
         if config.get("start_text"): txt += f"\n\n📝 {config.get('start_text')}"
@@ -2048,8 +2253,25 @@ async def check_join_cb(c, q):
         def __init__(self, u): self.from_user = u; self.text = "/start"
         async def reply(self, *a, **k): return await c.send_message(q.from_user.id, *a, **k)
     await start_cmd(c, FakeMsg(q.from_user))
-    # ==========================================
-# 6. CATEGORY, LANGUAGE, UPCOMING, ZONE ID, REDEEM, PREMIUM, TG TASK
+
+@app.on_callback_query(filters.regex(r"^reqdone_") & filters.user(ADMIN_ID) & unique_cb)
+async def reqdone_cb(c, q):
+    try:
+        req_id = q.data.split("_", 1)[1]
+        await get_db()
+        rdoc = await requests_col.find_one({"_id": ObjectId(req_id)})
+        if rdoc:
+            await requests_col.update_one({"_id": rdoc["_id"]}, {"$set": {"status": "done"}})
+            try:
+                await c.send_message(int(rdoc["uid"]), f"✅ **সুখবর!** আপনার রিকোয়েস্টকৃত **{rdoc['movie_name']}** সাইটে আপলোড করা হয়েছে! বটে সার্চ করে দেখে নিন 🍿")
+            except: pass
+        await q.answer("✅ ইউজারকে নোটিফিকেশন পাঠানো হয়েছে!", show_alert=True)
+        await q.message.edit_text((q.message.text or "") + "\n\n✅ **Completed & User Notified!**")
+    except Exception as e:
+        await q.answer(f"Error: {e}", show_alert=True)
+
+# ==========================================
+# 6. CATEGORY, LANGUAGE, SCHEDULED & SIMPLE UPCOMING, ZONE ID, REDEEM, PREMIUM, TG TASK
 # ==========================================
 @app.on_message(filters.command("setcategory", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_setcategory(c, m):
@@ -2089,20 +2311,325 @@ async def cmd_deletelanguage(c, m):
 @app.on_callback_query(filters.regex(r"^dellang_") & filters.user(ADMIN_ID) & unique_cb)
 async def dellang_cb(c, q): await get_db(); await langs_col.delete_one({"_id": ObjectId(q.data.split("_")[1])}); invalidate_home_cache(); await q.message.edit_text("✅ ভাষা ডিলিট হয়েছে!")
 
+def parse_schedule_datetime_bd(txt):
+    s = re.sub(r"\s+", " ", str(txt or "").strip())
+    fmts = [
+        "%Y-%m-%d %H:%M", "%Y-%m-%d %I:%M %p", "%Y-%m-%d %H:%M:%S",
+        "%d-%m-%Y %H:%M", "%d-%m-%Y %I:%M %p",
+        "%d/%m/%Y %H:%M", "%d/%m/%Y %I:%M %p",
+        "%Y/%m/%d %H:%M", "%Y-%m-%d"
+    ]
+    for fmt in fmts:
+        try:
+            dt_bd = datetime.strptime(s, fmt)
+            dt_utc = dt_bd - timedelta(hours=6)
+            ts = (dt_utc - datetime(1970, 1, 1)).total_seconds()
+            disp = dt_bd.strftime("%d %b %Y, %I:%M %p (BD)")
+            return ts, disp
+        except:
+            continue
+    return None, None
+
 @app.on_message(filters.command("addupcoming", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_addupcoming(c, m):
     txt = re.sub(r"^/addupcoming(?:@\w+)?\s*", "", m.text, count=1, flags=re.IGNORECASE).strip()
-    if "|" not in txt: admin_steps[m.from_user.id] = {"step": "upc_title_time"}; return await m.reply("📅 আপকামিং মুভি/সিরিজের নাম ও সময় লিখুন:\nউদাহরণ: `Bachelor Point Ep 140 | আজ সন্ধ্যা ৭টা`")
-    title, rtime = [x.strip() for x in txt.split("|", 1)]
+    if "|" in txt:
+        title, rtime = [x.strip() for x in txt.split("|", 1)]
+        await get_db(); conf = await get_config(); live_url = get_live_web_url(conf)
+        pid = "upc_" + ''.join(random.choices(string.ascii_letters + string.digits, k=8))
+        thumb = ""
+        if m.reply_to_message and (m.reply_to_message.photo or m.reply_to_message.document):
+            enc, mime, _, err = await extract_image_from_message(c, m.reply_to_message)
+            if enc: thumb = await save_poster_to_mongo(db, pid, enc, mime, live_url)
+        await upcoming_col.insert_one({"title": title, "release_time": rtime, "thumb_url": thumb, "scheduled": False, "created_at": datetime.utcnow().isoformat() + "Z"})
+        invalidate_home_cache()
+        return await m.reply(f"✅ আপকামিং নোটিশ অ্যাড হয়েছে!\n🎬 **{title}** | 🕒 {rtime}")
+
+    admin_steps[m.from_user.id] = {"step": "upc_mode_pick"}
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚀 Auto-Post Movie (তারিখ অনুযায়ী অটো আপলোড)", callback_data="upcmode_movie")],
+        [InlineKeyboardButton("📺 Auto-Post Series (তারিখ অনুযায়ী অটো আপলোড)", callback_data="upcmode_series")],
+        [InlineKeyboardButton("📅 Simple Notice (শুধু টাইটেল + পোস্টার)", callback_data="upcmode_notice")],
+        [InlineKeyboardButton("❌ বাতিল", callback_data="cmdrun_cancel")]
+    ])
+    await m.reply(
+        "📅 **আপকামিং অপশন বেছে নিন:**\n\n"
+        "• **Auto-Post Movie / Series:** আগে থেকেই ফাইল, পোস্টার ও নির্দিষ্ট **তারিখ-সময়** সেট করে রাখুন; সময় হলেই সাইট ও চ্যানেলে অটো আপলোড হয়ে যাবে!\n"
+        "• **Simple Notice:** শুধু আপকামিং শিডিউল ঘোষণা।",
+        reply_markup=kb
+    )
+
+@app.on_callback_query(filters.regex(r"^upcmode_") & filters.user(ADMIN_ID) & unique_cb)
+async def upcmode_cb(c, q):
+    mode = q.data.split("_", 1)[1]
+    if mode == "notice":
+        admin_steps[q.from_user.id] = {"step": "upc_title_time"}
+        return await q.message.edit_text("📅 আপকামিং মুভি/সিরিজের নাম ও সময় লিখুন:\nউদাহরণ: `Bachelor Point Ep 140 | আজ সন্ধ্যা ৭টা`")
+    is_sr = (mode == "series")
+    admin_steps[q.from_user.id] = {
+        "step": "upcsched_name", "content_type": "series" if is_sr else "movie",
+        "categories": [], "category": "All", "language": "", "current_lang": "",
+        "is_premium": False, "qualities": [], "seasons": [], "poster_b64": None,
+        "poster_mime": "image/jpeg", "tg_thumb_id": None, "thumb_url": ""
+    }
+    lbl = "সিরিজের" if is_sr else "মুভির"
+    await q.message.edit_text(f"🚀 **Scheduled Auto-Post ({'Series' if is_sr else 'Movie'})**\n\n১. **{lbl} নাম ও সাল দিন:**\nউদাহরণ: `Pushpa 3 2026`")
+
+@app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("upcsched_name") & ~filters.regex(r"^/") & unique_msg)
+async def handle_upcsched_name(c, m):
+    st = admin_steps[m.from_user.id]
+    n, y = parse_name_year(m.text, "")
+    st["name"] = n; st["year"] = y; st["title"] = f"{n} ({y})" if y else n
+    st["step"] = "upcsched_cat"
+    mk, _ = await get_multi_cat_markup("upccat_tog", "upccat_all", "upccat_clr", "upccat_done", st["categories"])
+    await m.reply(f"🎬 **{st['title']}**\n\n২. **Category সিলেক্ট করুন (একাধিক সিলেক্ট করা যাবে):**\n📌 নির্বাচিত: `{format_cats_str(st['categories'])}`", reply_markup=mk)
+
+@app.on_callback_query(filters.regex(r"^upccat_") & filters.user(ADMIN_ID) & unique_cb)
+async def upccat_cb(c, q):
+    st = admin_steps.get(q.from_user.id)
+    if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    cats = await get_categories_list(); sel = list(st.get("categories", []))
+    if q.data.startswith("upccat_tog_"):
+        idx = int(q.data.rsplit("_", 1)[1])
+        if 0 <= idx < len(cats):
+            cn = cats[idx]
+            if cn in sel: sel.remove(cn)
+            else: sel.append(cn)
+        st["categories"] = sel; st["category"] = format_cats_str(sel)
+        mk, _ = await get_multi_cat_markup("upccat_tog", "upccat_all", "upccat_clr", "upccat_done", sel)
+        return await q.message.edit_text(f"🎬 **{st['title']}**\n\n২. **Category সিলেক্ট করুন:**\n📌 নির্বাচিত: `{st['category']}`", reply_markup=mk)
+    elif q.data == "upccat_all":
+        st["categories"] = list(cats); st["category"] = format_cats_str(cats)
+        mk, _ = await get_multi_cat_markup("upccat_tog", "upccat_all", "upccat_clr", "upccat_done", st["categories"])
+        return await q.message.edit_text(f"🎬 **{st['title']}**\n\n২. **Category সিলেক্ট করুন:**\n📌 নির্বাচিত: `{st['category']}`", reply_markup=mk)
+    elif q.data == "upccat_clr":
+        st["categories"] = []; st["category"] = "All"
+        mk, _ = await get_multi_cat_markup("upccat_tog", "upccat_all", "upccat_clr", "upccat_done", [])
+        return await q.message.edit_text(f"🎬 **{st['title']}**\n\n২. **Category সিলেক্ট করুন:**\n📌 নির্বাচিত: `All`", reply_markup=mk)
+    elif q.data == "upccat_done":
+        st["step"] = "upcsched_lang"; lm, _ = await get_lang_markup("upclang", "upclang_skip")
+        return await q.message.edit_text(f"✅ Categories: **{st['category']}**\n\n৩. **Language** সিলেক্ট করুন:", reply_markup=lm)
+
+@app.on_callback_query(filters.regex(r"^upclang_") & filters.user(ADMIN_ID) & unique_cb)
+async def upclang_cb(c, q):
+    st = admin_steps.get(q.from_user.id)
+    if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    val = q.data.split("_")[1]
+    if val == "skip": st["language"] = ""
+    else:
+        langs = await get_languages_list()
+        st["language"] = langs[int(val)] if int(val) < len(langs) else ""
+    st["current_lang"] = st["language"]
+    st["step"] = "upcsched_poster"
+    ps = "💎 Premium" if st.get("is_premium") else "👤 Regular"
+    await q.message.edit_text(
+        f"✅ Language: **{st['language'] or 'None'}**\n\n৪. 🖼 **ল্যান্ডস্কোপ (16:9) পোস্টার ছবি অথবা ছবির লিংক পাঠান:**\n🔰 টাইপ: **{ps}**",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💎 Toggle Premium/Regular", callback_data="upcprem_toggle")]])
+    )
+
+@app.on_callback_query(filters.regex(r"^upcprem_toggle$") & filters.user(ADMIN_ID) & unique_cb)
+async def upcprem_toggle_cb(c, q):
+    st = admin_steps.get(q.from_user.id)
+    if st:
+        st["is_premium"] = not st.get("is_premium", False)
+        ps = "💎 Premium" if st["is_premium"] else "👤 Regular"
+        await q.message.edit_text(
+            f"✅ Language: **{st.get('language') or 'None'}**\n\n৪. 🖼 **ল্যান্ডস্কোপ (16:9) পোস্টার ছবি অথবা ছবির লিংক পাঠান:**\n🔰 টাইপ: **{ps}**",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💎 Toggle Premium/Regular", callback_data="upcprem_toggle")]])
+        )
+
+async def show_upcsched_upload_prompt(mo, st, edit=True):
+    langs = await get_languages_list()
+    cur_l = st.get("current_lang", "")
+    if st["content_type"] == "movie":
+        st["step"] = "upcsched_qual"
+        qs = ", ".join([f"{q['name']}({q.get('lang') or 'Def'})" for q in st.get("qualities", [])]) or "None"
+        extra = [[InlineKeyboardButton(f"📅 Next: Set Publish Date ({len(st.get('qualities', []))})", callback_data="upcsched_setdate")]] if st.get("qualities") else None
+        mk = get_quality_lang_markup("upcqual", "upcsched_setdate" if st.get("qualities") else None, "📅 Set Publish Date" if st.get("qualities") else "", None, langs=langs, cur_lang=cur_l, lang_prefix="upcqlang", extra_rows=extra)
+        txt = f"৫. **Quality ও ভিডিও ফাইল দিন:**\n🌐 ভাষা: **{cur_l or 'Default'}**\n🎞 Added: `{qs}`"
+    else:
+        st["step"] = "upcsched_ssn"
+        ns = len(st["seasons"]) + 1
+        btns = [[InlineKeyboardButton(f"📺 Season {ns}", callback_data=f"upcssn_{ns}")]]
+        for s in st["seasons"]:
+            btns.append([InlineKeyboardButton(f"📂 Season {s['season_no']} ({len(s.get('episodes', []))} Eps)", callback_data=f"upcssn_{s['season_no']}")])
+        if any(e.get("qualities") for s in st["seasons"] for e in s.get("episodes", [])):
+            btns.append([InlineKeyboardButton("📅 Next: Set Publish Date ➡️", callback_data="upcsched_setdate")])
+        mk = InlineKeyboardMarkup(btns)
+        txt = f"৫. **Season নম্বর দিন** (যেমন: `1`):"
+    if edit: await mo.edit_text(txt, reply_markup=mk)
+    else: await mo.reply(txt, reply_markup=mk)
+
+@app.on_message((filters.photo | filters.document) & filters.user(ADMIN_ID) & filters.private & is_in_step("upcsched_poster") & unique_msg)
+async def handle_upcsched_poster(c, m):
+    msg = await m.reply("⏳ পোস্টার প্রসেস হচ্ছে...")
+    enc, mime, tg_fid, err = await extract_image_from_message(c, m)
+    if err or not enc: return await msg.edit_text(err or "❌ ছবি ডাউনলোড করা যায়নি!")
+    st = admin_steps.get(m.from_user.id)
+    if not st: return
+    st["poster_b64"] = enc; st["poster_mime"] = mime; st["tg_thumb_id"] = tg_fid
+    await show_upcsched_upload_prompt(msg, st, edit=True)
+
+@app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("upcsched_poster") & ~filters.regex(r"^/") & unique_msg)
+async def handle_upcsched_poster_url(c, m):
+    url = m.text.strip()
+    if not url.startswith("http"): return await m.reply("❌ দয়া করে ছবি অথবা ইমেজ লিংক (`https://...`) পাঠান।")
+    st = admin_steps.get(m.from_user.id)
+    if not st: return
+    st["thumb_url"] = url
+    await show_upcsched_upload_prompt(m, st, edit=False)
+
+@app.on_callback_query(filters.regex(r"^upcqlang_") & filters.user(ADMIN_ID) & unique_cb)
+async def upcqlang_cb(c, q):
+    st = admin_steps.get(q.from_user.id)
+    if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    val = q.data.split("_", 1)[1]
+    if val == "none": st["current_lang"] = ""
+    else:
+        langs = await get_languages_list(); idx = int(val)
+        st["current_lang"] = langs[idx] if idx < len(langs) else ""
+    if st["content_type"] == "movie":
+        await show_upcsched_upload_prompt(q.message, st, edit=True)
+    else:
+        await show_upcsched_ep_quals(q.message, st, edit=True)
+
+@app.on_callback_query(filters.regex(r"^upcqual_") & filters.user(ADMIN_ID) & unique_cb)
+async def upcqual_cb(c, q):
+    st = admin_steps.get(q.from_user.id)
+    if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    val = q.data.split("_", 1)[1]
+    if val == "custom":
+        st["step"] = "upcsched_cq"; return await q.message.edit_text("✏️ কাস্টম কোয়ালিটির নাম লিখুন:")
+    st["current_quality"] = val; st["step"] = "upcsched_mfile"
+    await q.message.edit_text(f"📤 এবার **{val}** ভিডিও ফাইল পাঠান:")
+
+@app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("upcsched_cq") & ~filters.regex(r"^/") & unique_msg)
+async def handle_upcsched_cq(c, m):
+    st = admin_steps[m.from_user.id]; st["current_quality"] = m.text.strip(); st["step"] = "upcsched_mfile"
+    await m.reply(f"📤 এবার **{st['current_quality']}** ভিডিও ফাইল পাঠান:")
+
+@app.on_message((filters.video | filters.document | filters.audio) & filters.user(ADMIN_ID) & filters.private & is_in_step("upcsched_mfile") & unique_msg)
+async def handle_upcsched_mfile(c, m):
+    st = admin_steps[m.from_user.id]; fid = m.video.file_id if m.video else (m.document.file_id if m.document else m.audio.file_id)
+    st["qualities"].append({"name": st.get("current_quality", "HD"), "lang": st.get("current_lang", ""), "file_id": fid})
+    await show_upcsched_upload_prompt(m, st, edit=False)
+
+async def show_upcsched_ep_quals(mo, st, edit=True):
+    st["step"] = "upcsched_epq"
+    ssn = st["seasons"][st["cur_s_idx"]]; ep = ssn["episodes"][st["cur_e_idx"]]
+    langs = await get_languages_list(); cur_l = st.get("current_lang", "")
+    added = ", ".join([f"{q['name']}({q.get('lang') or 'Def'})" for q in ep.get("qualities", [])]) or "None"
+    extra = [
+        [InlineKeyboardButton("⏭ Next Episode", callback_data="upcep_next")],
+        [InlineKeyboardButton("📅 Next: Set Publish Date ➡️", callback_data="upcsched_setdate")]
+    ]
+    mk = get_quality_lang_markup("upcsqual", None, "", None, langs=langs, cur_lang=cur_l, lang_prefix="upcqlang", extra_rows=extra)
+    txt = f"📺 S{ssn['season_no']} | 🎬 E{ep['ep_no']}\n🌐 ভাষা: **{cur_l or 'Default'}**\n🎞 Added: `{added}`"
+    if edit: await mo.edit_text(txt, reply_markup=mk)
+    else: await mo.reply(txt, reply_markup=mk)
+
+@app.on_callback_query(filters.regex(r"^upcssn_") & filters.user(ADMIN_ID) & unique_cb)
+async def upcssn_cb(c, q):
+    st = admin_steps.get(q.from_user.id)
+    if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    sno = clean_season_no(q.data.split("_", 1)[1])
+    si = next((i for i, s in enumerate(st["seasons"]) if s["season_no"] == sno), None)
+    if si is None: st["seasons"].append({"season_no": sno, "episodes": []}); si = len(st["seasons"]) - 1
+    st["cur_s_idx"] = si; st["step"] = "upcsched_epno"
+    ne = len(st["seasons"][si]["episodes"]) + 1
+    await q.message.edit_text(f"📺 Season {sno} — **Episode নম্বর দিন:**", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"🎬 Episode {ne}", callback_data=f"upcep_{ne}")]]))
+
+@app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("upcsched_ssn") & ~filters.regex(r"^/") & unique_msg)
+async def handle_upcsched_ssn_txt(c, m):
+    st = admin_steps[m.from_user.id]; sno = clean_season_no(m.text.strip())
+    si = next((i for i, s in enumerate(st["seasons"]) if s["season_no"] == sno), None)
+    if si is None: st["seasons"].append({"season_no": sno, "episodes": []}); si = len(st["seasons"]) - 1
+    st["cur_s_idx"] = si; st["step"] = "upcsched_epno"
+    ne = len(st["seasons"][si]["episodes"]) + 1
+    await m.reply(f"📺 Season {sno} — **Episode নম্বর দিন:**", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"🎬 Episode {ne}", callback_data=f"upcep_{ne}")]]))
+
+@app.on_callback_query(filters.regex(r"^upcep_") & filters.user(ADMIN_ID) & unique_cb)
+async def upcep_cb(c, q):
+    st = admin_steps.get(q.from_user.id)
+    if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    v = q.data.split("_", 1)[1]
+    if v == "next":
+        st["step"] = "upcsched_epno"; ne = len(st["seasons"][st["cur_s_idx"]]["episodes"]) + 1
+        return await q.message.edit_text("🎬 পরবর্তী **Episode নম্বর দিন:**", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"🎬 Episode {ne}", callback_data=f"upcep_{ne}")]]))
+    eno = clean_ep_no(v); eps = st["seasons"][st["cur_s_idx"]]["episodes"]
+    ei = next((i for i, e in enumerate(eps) if e["ep_no"] == eno), None)
+    if ei is None: eps.append({"ep_no": eno, "qualities": []}); ei = len(eps) - 1
+    st["cur_e_idx"] = ei
+    await show_upcsched_ep_quals(q.message, st, edit=True)
+
+@app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("upcsched_epno") & ~filters.regex(r"^/") & unique_msg)
+async def handle_upcsched_epno_txt(c, m):
+    st = admin_steps[m.from_user.id]; eno = clean_ep_no(m.text.strip()); eps = st["seasons"][st["cur_s_idx"]]["episodes"]
+    ei = next((i for i, e in enumerate(eps) if e["ep_no"] == eno), None)
+    if ei is None: eps.append({"ep_no": eno, "qualities": []}); ei = len(eps) - 1
+    st["cur_e_idx"] = ei
+    await show_upcsched_ep_quals(m, st, edit=False)
+
+@app.on_callback_query(filters.regex(r"^upcsqual_") & filters.user(ADMIN_ID) & unique_cb)
+async def upcsqual_cb(c, q):
+    st = admin_steps.get(q.from_user.id)
+    if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    v = q.data.split("_", 1)[1]
+    if v == "custom": st["step"] = "upcsched_scq"; return await q.message.edit_text("✏️ কাস্টম কোয়ালিটির নাম লিখুন:")
+    st["current_quality"] = v; st["step"] = "upcsched_sfile"
+    await q.message.edit_text(f"📤 এবার **{v}** এপিসোড ফাইল পাঠান:")
+
+@app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("upcsched_scq") & ~filters.regex(r"^/") & unique_msg)
+async def handle_upcsched_scq(c, m):
+    st = admin_steps[m.from_user.id]; st["current_quality"] = m.text.strip(); st["step"] = "upcsched_sfile"
+    await m.reply(f"📤 এবার **{st['current_quality']}** এপিসোড ফাইল পাঠান:")
+
+@app.on_message((filters.video | filters.document | filters.audio) & filters.user(ADMIN_ID) & filters.private & is_in_step("upcsched_sfile") & unique_msg)
+async def handle_upcsched_sfile(c, m):
+    st = admin_steps[m.from_user.id]; fid = m.video.file_id if m.video else (m.document.file_id if m.document else m.audio.file_id)
+    ep = st["seasons"][st["cur_s_idx"]]["episodes"][st["cur_e_idx"]]
+    ep["qualities"].append({"name": st.get("current_quality", "HD"), "lang": st.get("current_lang", ""), "file_id": fid})
+    await show_upcsched_ep_quals(m, st, edit=False)
+
+@app.on_callback_query(filters.regex(r"^upcsched_setdate$") & filters.user(ADMIN_ID) & unique_cb)
+async def upcsched_setdate_cb(c, q):
+    st = admin_steps.get(q.from_user.id)
+    if not st: return await q.answer("❌ সেশন এক্সপায়ার!", show_alert=True)
+    st["step"] = "upcsched_datetime"
+    now_bd = (datetime.utcnow() + timedelta(hours=6) + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
+    await q.message.edit_text(
+        f"🕒 **কবে ও কয়টায় অটো পোস্ট হবে তা লিখুন (বাংলাদেশ সময় অনুযায়ী):**\n\n"
+        f"উদাহরণ:\n• `{now_bd}`\n• `2026-12-10 08:30 PM`\n• `10-12-2026 20:30`"
+    )
+
+@app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("upcsched_datetime") & ~filters.regex(r"^/") & unique_msg)
+async def handle_upcsched_datetime(c, m):
+    ts, disp = parse_schedule_datetime_bd(m.text)
+    if not ts:
+        return await m.reply("❌ তারিখ ও সময়ের ফরম্যাট বুঝতে পারিনি! এভাবে লিখুন:\n`2026-12-10 20:00` অথবা `10-12-2026 08:00 PM`")
+    st = admin_steps.pop(m.from_user.id)
     await get_db(); conf = await get_config(); live_url = get_live_web_url(conf)
-    pid = "upc_" + ''.join(random.choices(string.ascii_letters + string.digits, k=8))
-    thumb = ""
-    if m.reply_to_message and (m.reply_to_message.photo or m.reply_to_message.document):
-        enc, mime, _, err = await extract_image_from_message(c, m.reply_to_message)
-        if enc: thumb = await save_poster_to_mongo(db, pid, enc, mime, live_url)
-    await upcoming_col.insert_one({"title": title, "release_time": rtime, "thumb_url": thumb, "created_at": datetime.utcnow().isoformat() + "Z"})
+    target_id = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
+    thumb_url = st.get("thumb_url") or ""
+    if st.get("poster_b64"):
+        thumb_url = await save_poster_to_mongo(db, target_id, st["poster_b64"], st.get("poster_mime", "image/jpeg"), live_url)
+    doc = {
+        "scheduled": True, "published": False, "publish_at": ts, "target_id": target_id,
+        "content_type": st["content_type"], "title": st["title"], "name": st["name"], "year": st.get("year", ""),
+        "category": st.get("category", "All"), "categories": st.get("categories") or ["All"],
+        "language": st.get("language", ""), "is_premium": st.get("is_premium", False),
+        "qualities": st.get("qualities", []), "seasons": st.get("seasons", []),
+        "thumb_url": thumb_url, "tg_thumb_id": st.get("tg_thumb_id"),
+        "release_time": disp, "created_at": datetime.utcnow().isoformat() + "Z"
+    }
+    await upcoming_col.insert_one(doc)
     invalidate_home_cache()
-    await m.reply(f"✅ আপকামিং অ্যাড হয়েছে!\n🎬 **{title}** | 🕒 {rtime}")
+    await m.reply(
+        f"✅ **Scheduled Auto-Post সেভ হয়েছে!**\n\n"
+        f"🎬 **{st['title']}** ({'Series' if st['content_type']=='series' else 'Movie'})\n"
+        f"🕒 অটো পাবলিশ হবে: **{disp}**\n"
+        f"_(সময় হওয়া পর্যন্ত এটি Upcoming সেকশনে দেখাবে, এবং সময় হলেই অটো সাইট ও চ্যানেলে পোস্ট হয়ে যাবে!)_"
+    )
 
 @app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("upc_title_time") & ~filters.regex(r"^/") & unique_msg)
 async def handle_upc_text(c, m):
@@ -2120,7 +2647,7 @@ async def handle_upc_photo(c, m):
         st = admin_steps.pop(m.from_user.id); await get_db(); conf = await get_config(); live_url = get_live_web_url(conf)
         pid = "upc_" + ''.join(random.choices(string.ascii_letters + string.digits, k=8))
         thumb = await save_poster_to_mongo(db, pid, enc, mime, live_url)
-        await upcoming_col.insert_one({"title": st["title"], "release_time": st["release_time"], "thumb_url": thumb, "created_at": datetime.utcnow().isoformat() + "Z"})
+        await upcoming_col.insert_one({"title": st["title"], "release_time": st["release_time"], "thumb_url": thumb, "scheduled": False, "created_at": datetime.utcnow().isoformat() + "Z"})
         invalidate_home_cache()
         await msg.edit_text(f"✅ আপকামিং ও পোস্টার MongoDB-তে সেভ হয়েছে: **{st['title']}**")
     except Exception as e:
@@ -2130,7 +2657,7 @@ async def handle_upc_photo(c, m):
 async def cmd_delupcoming(c, m):
     await get_db(); items = await upcoming_col.find().to_list(100)
     if not items: return await m.reply("❌ কোনো আপকামিং নেই! উদাহরণ: `/addupcoming KGF 3 | কাল রাত ৮টা`")
-    await m.reply("🗑 ডিলিট করতে ক্লিক করুন:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"❌ {i['title'][:25]}", callback_data=f"delupc_{i['_id']}")] for i in items]))
+    await m.reply("🗑 ডিলিট করতে ক্লিক করুন:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"❌ {'🚀 ' if i.get('scheduled') else ''}{i['title'][:24]}", callback_data=f"delupc_{i['_id']}")] for i in items]))
 
 @app.on_callback_query(filters.regex(r"^delupc_") & filters.user(ADMIN_ID) & unique_cb)
 async def delupc_cb(c, q): await get_db(); await upcoming_col.delete_one({"_id": ObjectId(q.data.split("_")[1])}); invalidate_home_cache(); await q.message.edit_text("✅ ডিলিট হয়েছে!")
@@ -2278,7 +2805,6 @@ async def cmd_deletepremium(c, m):
     args = m.text.split()
     if len(args) < 2 or not args[1].isdigit(): return await m.reply("❌ **সঠিক নিয়ম ও উদাহরণ:**\n`/deletepremium 12345678`")
     await get_db(); await users_col.update_one({"_id": int(args[1])}, {"$set": {"premium_until": None}}); await m.reply(f"✅ User `{args[1]}` এর প্রিমিয়াম রিমুভ হয়েছে!")
-
 # ==========================================
 # 7. MOVIES WORKFLOW (UNLIMITED MULTI-CATEGORY + DUPLICATE CHECK + MULTI-LANGUAGE + REVIEW & CONFIRM)
 # ==========================================
@@ -2568,6 +3094,7 @@ async def search_files_list(is_series, raw_query):
         return all_docs
     name, year = parse_name_year(raw, "")
     nq = (name or raw).lower().strip()
+    nq_lat = bn_to_latin(nq)
     res = []
     for d in all_docs:
         title = str(d.get("title", "")).lower()
@@ -2575,7 +3102,9 @@ async def search_files_list(is_series, raw_query):
         dyear = str(d.get("year", "")).lower()
         dcat = ", ".join(get_doc_categories(d)).lower()
         did = str(d.get("_id", "")).lower()
-        if (nq in title or nq in dname or nq == did or nq in dcat) and (not year or year.lower() in title or year.lower() == dyear):
+        t_lat = bn_to_latin(title)
+        match_txt = (nq in title or nq in dname or nq == did or nq in dcat or (len(nq_lat) >= 3 and nq_lat in t_lat))
+        if match_txt and (not year or year.lower() in title or year.lower() == dyear):
             res.append(d)
     return res
 
@@ -3004,7 +3533,8 @@ async def handle_edmv_poster_url(c, m):
         await msg.delete(); await show_edit_movie_panel(m, f_id, edit=False)
     except Exception as e:
         await msg.edit_text(f"❌ এরর: `{e}`")
-        # ==========================================
+
+# ==========================================
 # 8. SERIES WORKFLOW (UNLIMITED MULTI-CATEGORY + DUPLICATE CHECK + NEXT EPISODE + MULTI-LANGUAGE + REVIEW & CONFIRM)
 # ==========================================
 async def show_sr_cat_prompt(mo, st, edit=True):
@@ -3873,7 +4403,8 @@ async def handle_admin_file(c, m):
     thumb_url = ""
     if st_data.get("poster_b64"):
         thumb_url = await save_poster_to_mongo(tdb, sid, st_data["poster_b64"], st_data.get("poster_mime", "image/jpeg"), live_url)
-    nf = {"_id": sid, "title": st_data["title"], "name": st_data["title"], "category": "All", "categories": ["All"], "is_premium": st_data.get("is_premium", False), "file_id": fid, "thumb_url": thumb_url, "tg_thumb_id": st_data.get("tg_thumb_id"), "created_at": datetime.utcnow().isoformat() + "Z", "views": 0, "likes": [], "comments": []}
+    n, y = parse_name_year(st_data["title"], "")
+    nf = {"_id": sid, "title": st_data["title"], "name": n or st_data["title"], "year": y, "category": "All", "categories": ["All"], "is_premium": st_data.get("is_premium", False), "file_id": fid, "thumb_url": thumb_url, "tg_thumb_id": st_data.get("tg_thumb_id"), "created_at": datetime.utcnow().isoformat() + "Z", "views": 0, "likes": [], "comments": []}
     await tdb["files"].insert_one(nf); del admin_steps[m.from_user.id]; invalidate_home_cache()
     asyncio.create_task(notify_new_post(c, nf, conf))
     await msg.edit_text(f"✅ ফাইল ও পোস্টার MongoDB-তে অ্যাড হয়েছে! ID: `{sid}`")
@@ -4120,13 +4651,14 @@ async def legacy_auto_cb(c, q):
         admin_steps[q.from_user.id] = {"step": "auto_wait", "title": td["title"], "file_id": sd["file_id"], "thumb_url": ""}
         return await q.message.edit_text(f"✅ **{td['title']}**", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💎 Premium", callback_data="auto_prem")], [InlineKeyboardButton("👤 Regular", callback_data="auto_reg")]]))
     sid = ''.join(random.choices(string.ascii_letters + string.digits, k=8)); tdb = await pick_least_used_db_async()
-    nf = {"_id": sid, "title": sd["title"], "name": sd["title"], "category": "All", "categories": ["All"], "is_premium": (q.data == "auto_prem"), "file_id": sd["file_id"], "thumb_url": sd["thumb_url"], "created_at": datetime.utcnow().isoformat() + "Z", "views": 0, "likes": [], "comments": []}
+    n, y = parse_name_year(sd["title"], "")
+    nf = {"_id": sid, "title": sd["title"], "name": n or sd["title"], "year": y, "category": "All", "categories": ["All"], "is_premium": (q.data == "auto_prem"), "file_id": sd["file_id"], "thumb_url": sd["thumb_url"], "created_at": datetime.utcnow().isoformat() + "Z", "views": 0, "likes": [], "comments": []}
     await tdb["files"].insert_one(nf); del admin_steps[q.from_user.id]; invalidate_home_cache()
     asyncio.create_task(notify_new_post(c, nf, await get_config()))
     await q.message.edit_text(f"✅ আপলোড সফল! ID: `{sid}`")
 
 # ==========================================
-# 9B. GROUP SMART SEARCH (BANGLA / ENGLISH -> 3-LANGUAGE REPLY: BN + EN + HI)
+# 9B. GROUP SMART SEARCH (BANGLA / ENGLISH -> 3-LANGUAGE REPLY: BN + EN + HI + REQUEST TO ADMIN)
 # ==========================================
 _BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 _BN_PHONETIC = {
@@ -4152,9 +4684,12 @@ _BN_WORDS = {
     "হাউস": "house", "অ্যান্ড": "and", "এন্ড": "and", "দ্য": "the", "দ্যা": "the", "অফ": "of",
     "স্পাইডার": "spider", "আয়রন": "iron", "ব্যাট": "bat", "সুপার": "super", "ডার্ক": "dark",
     "পুষ্পা": "pushpa", "পুস্পা": "pushpa", "পাঠান": "pathaan", "জওয়ান": "jawan", "তুফান": "toofan",
-    "প্রিয়তমা": "priyotoma", "কেজিএফ": "kgf", "আরআরআর": "rrr", "বাহুবলী": "bahubali", "দঙ্গল": "dangal"
+    "প্রিয়তমা": "priyotoma", "কেজিএফ": "kgf", "আরআরআর": "rrr", "বাহুবলী": "bahubali", "দঙ্গল": "dangal",
+    "অ্যাভেঞ্জার্স": "avengers", "এভেঞ্জার্স": "avengers", "টাইটানিক": "titanic", "অবতার": "avatar",
+    "জোকার": "joker", "ব্যাটম্যান": "batman", "সুপারম্যান": "superman", "ডেডপুল": "deadpool"
 }
 _EN_NOISE = {"movie", "movies", "full", "series", "web", "webseries", "drama", "film", "hd", "4k", "download", "link", "please", "pls", "bro", "vai", "bhai", "give", "send", "need", "want", "chahiye", "milega", "kahan", "dubbed", "hindi", "bangla", "bengali", "english", "sub", "esub"}
+PENDING_SEARCH_REQS = {}
 
 def bn_to_latin(text):
     s = str(text or "").translate(_BN_DIGITS).strip().lower()
@@ -4306,14 +4841,45 @@ async def cmd_search(c, m):
     if matches:
         txt, kb = build_3lang_search_reply(matches)
         return await m.reply(txt, reply_markup=kb)
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("📥 Request in Bot / বটে রিকোয়েস্ট করুন", url=f"https://t.me/{BOT_USERNAME}?start=home")]])
+    rk = ''.join(random.choices(string.ascii_letters + string.digits, k=10))
+    if len(PENDING_SEARCH_REQS) > 2000: PENDING_SEARCH_REQS.clear()
+    PENDING_SEARCH_REQS[rk] = q
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📩 Send Request to Admin / অ্যাডমিনকে রিকোয়েস্ট পাঠান", callback_data=f"reqadm_{rk}")],
+        [InlineKeyboardButton("🍿 Open Bot / বটে যান", url=f"https://t.me/{BOT_USERNAME}?start=home")]
+    ])
     await m.reply(
         f"❌ **`{q}` খুঁজে পাওয়া যায়নি!**\n\n"
-        f"🇧🇩 **বাংলা:** এই মুভি বা সিরিজটি এখনো আপলোড করা হয়নি। বটের Profile থেকে Movie Request পাঠান।\n"
-        f"🇬🇧 **English:** Not uploaded yet. Open the bot and send a Movie Request from Profile.\n"
-        f"🇮🇳 **हिन्दी:** यह मूवी/सीरीज़ अभी अपलोड नहीं हुई है। बॉट के Profile में जाकर Movie Request भेजें।",
+        f"🇧🇩 **বাংলা:** এই মুভি বা সিরিজটি এখনো আপলোড করা হয়নি (অথবা নাম ভুল হতে পারে)। নিচের বাটনে চাপ দিয়ে সরাসরি অ্যাডমিনকে রিকোয়েস্ট পাঠান।\n"
+        f"🇬🇧 **English:** Not found or wrong spelling. Tap below to request this directly to Admin.\n"
+        f"🇮🇳 **हिन्दी:** यह मूवी/सीरीज़ नहीं मिली। नीचे बटन दबाकर सीधे एडमिन को रिक्वेस्ट भेजें।",
         reply_markup=kb
     )
+
+@app.on_callback_query(filters.regex(r"^reqadm_") & unique_cb)
+async def reqadm_cb(c, q):
+    rk = q.data.split("_", 1)[1]
+    movie_name = PENDING_SEARCH_REQS.get(rk)
+    if not movie_name:
+        return await q.answer("❌ রিকোয়েস্টের সময় শেষ হয়েছে, আবার /search দিন।", show_alert=True)
+    await get_db()
+    uid = q.from_user.id
+    full_name = f"{q.from_user.first_name} {q.from_user.last_name or ''}".strip()
+    res = await requests_col.insert_one({
+        "uid": uid, "name": full_name, "movie_name": movie_name,
+        "status": "pending", "created_at": datetime.utcnow().isoformat() + "Z"
+    })
+    try:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Added / Notify User", callback_data=f"reqdone_{res.inserted_id}")]])
+        await c.send_message(
+            ADMIN_ID,
+            f"📥 **New Movie/Series Request (From Search)!**\n\n🎬 Name: **{movie_name}**\n👤 User: {full_name} (`{uid}`)",
+            reply_markup=kb
+        )
+    except Exception as e:
+        print("reqadm send error:", e, flush=True)
+    await q.answer("✅ অ্যাডমিনের কাছে রিকোয়েস্ট পাঠানো হয়েছে!", show_alert=True)
+    await q.message.edit_text(f"✅ আপনার **{movie_name}** রিকোয়েস্ট অ্যাডমিনের কাছে পাঠানো হয়েছে! আপলোড হলেই নোটিফিকেশন পাবেন।")
 
 @app.on_message(filters.group & filters.text & ~filters.regex(r"^/") & unique_msg)
 async def group_auto_search_handler(c, m):
@@ -4330,9 +4896,26 @@ async def group_auto_search_handler(c, m):
         await m.reply(txt, reply_markup=kb)
     except Exception as e:
         print("Group Search Error:", e, flush=True)
-        # ==========================================
-# 10. FLASK WEB API & MONGODB POSTER HOSTING + STRICT AD + TG VERIFY + TUTORIALS
 # ==========================================
+# 10. FLASK WEB API & MONGODB POSTER HOSTING + UPTIME + SEARCH HISTORY + AVATAR + STRICT AD
+# ==========================================
+@web.route('/ping')
+@web.route('/health')
+def health_ping():
+    return jsonify({
+        "status": "ok",
+        "uptime_sec": int(time.time() - SERVER_START_TS),
+        "pings": UPTIME_STATS["pings"],
+        "last_status": UPTIME_STATS["last_status"]
+    })
+
+@web.route('/uptime')
+def uptime_view():
+    return jsonify({
+        "server_uptime_sec": int(time.time() - SERVER_START_TS),
+        "stats": UPTIME_STATS
+    })
+
 @web.route('/poster/<poster_id>')
 def serve_poster_from_mongo(poster_id):
     if poster_id == "default":
@@ -4457,6 +5040,21 @@ def serve_site_logo():
   <text x="100" y="118" font-family="sans-serif" font-weight="800" font-size="72" fill="#fff" text-anchor="middle">{initials}</text>
 </svg>"""
     return Response(svg.encode("utf-8"), mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=600"})
+
+@web.route('/api/avatar/<int:uid>')
+def serve_user_avatar(uid):
+    raw, mime = fetch_tg_user_avatar_bytes_sync(uid)
+    if raw:
+        return Response(raw, mimetype=mime or "image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
+    name_arg = (request.args.get("n") or "").strip()
+    if not name_arg:
+        u = sync_db["users"].find_one({"_id": uid}, {"name": 1}) or {}
+        name_arg = u.get("name") or "U"
+    ch = html.escape(name_arg[:1].upper() or "U")
+    colors = ["#4f46e5", "#7c3aed", "#db2777", "#e11d48", "#059669", "#0284c7", "#d97706"]
+    col = colors[abs(uid) % len(colors)]
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="{col}"/><text x="32" y="41" font-family="sans-serif" font-weight="700" font-size="28" fill="#fff" text-anchor="middle">{ch}</text></svg>"""
+    return Response(svg.encode("utf-8"), mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=3600"})
 
 @web.route('/api/welcome_audio')
 def serve_welcome_audio():
@@ -5164,7 +5762,7 @@ def redeem_coupon():
         secs = c.get("duration_seconds", 86400); u = sync_db["users"].find_one({"_id": uid}) or {}
         base = u.get("premium_until") if u.get("premium_until") and u["premium_until"] > datetime.now() else datetime.now()
         sync_db["users"].update_one({"_id": uid}, {"$set": {"premium_until": base + timedelta(seconds=secs)}}, upsert=True)
-        lbl = c.get("duration_label", "Premium"); send_tg_api_fallback(uid, f"🎉 **{lbl}** প্রিমিয়াম চালু হয়েছে!")
+        lbl = c.get("duration_label", "Premium"); send_tg_api_fallback(uid, f"🎉 {lbl} প্রিমিয়াম চালু হয়েছে!")
         return jsonify({"status": "success", "msg": f"✅ Activated {lbl} Premium!"})
     coin = random.randint(c["min"], c["max"]) if c.get("is_random") else c.get("coins", 0)
     sync_db["users"].update_one({"_id": uid}, {"$inc": {"balance": coin}}, upsert=True); send_tg_api_fallback(uid, f"🎉 +{coin} Coins")
@@ -5181,19 +5779,74 @@ def buy_with_coin():
 
 @web.route('/api/request_movie', methods=['POST'])
 def request_movie():
-    d = request.json; name = (d.get("movie_name") or "").strip()
-    if not name: return jsonify({"status": "error", "msg": "❌ মুভির নাম লিখুন!"})
-    send_tg_api_fallback(ADMIN_ID, f"📥 **New Request!**\n🎬 **{name}**\n👤 `{d.get('uid')}`"); return jsonify({"status": "success", "msg": "✅ রিকোয়েস্ট পাঠানো হয়েছে!"})
+    d = request.json or {}
+    name = (d.get("movie_name") or "").strip()
+    if not name:
+        return jsonify({"status": "error", "msg": "❌ মুভির নাম লিখুন!"})
+    uid = int(d.get("uid") or 0)
+    u_doc = sync_db["users"].find_one({"_id": uid}, {"name": 1}) if uid else {}
+    full_name = (d.get("full_name") or (u_doc or {}).get("name") or f"User {uid}").strip()
+    source = (d.get("source") or "MiniApp").strip()
+    res = sync_db["movie_requests"].insert_one({
+        "uid": uid,
+        "name": full_name,
+        "movie_name": name,
+        "source": source,
+        "status": "pending",
+        "created_at": datetime.utcnow().isoformat() + "Z"
+    })
+    msg_html = (
+        f"📥 <b>New Movie / Series Request!</b>\n\n"
+        f"🎬 <b>Name:</b> {html.escape(name)}\n"
+        f"👤 <b>User:</b> {html.escape(full_name)} (<code>{uid}</code>)\n"
+        f"📍 <b>Source:</b> {html.escape(source)}"
+    )
+    rm = {"inline_keyboard": [[{"text": "✅ Added / Notify User", "callback_data": f"reqdone_{res.inserted_id}"}]]}
+    sent = send_tg_api_fallback(ADMIN_ID, msg_html, reply_markup=rm, parse_html=True)
+    if not sent:
+        return jsonify({"status": "error", "msg": "⚠️ অ্যাডমিনের সাথে সংযোগে সমস্যা হয়েছে, আবার চেষ্টা করুন!"})
+    return jsonify({"status": "success", "msg": "✅ আপনার রিকোয়েস্ট অ্যাডমিনের কাছে পাঠানো হয়েছে!"})
+
+@web.route('/api/search_history', methods=['GET', 'POST'])
+def api_search_history():
+    if request.method == 'GET':
+        uid = int(request.args.get("uid") or 0)
+        if not uid: return jsonify({"history": []})
+        u = sync_db["users"].find_one({"_id": uid}, {"search_history": 1}) or {}
+        return jsonify({"history": u.get("search_history", [])})
+    d = request.json or {}
+    uid = int(d.get("uid") or 0)
+    act = d.get("action", "add")
+    q = (d.get("query") or "").strip()[:80]
+    if not uid: return jsonify({"status": "error", "history": []})
+    u = sync_db["users"].find_one({"_id": uid}, {"search_history": 1}) or {}
+    hist = [str(x) for x in u.get("search_history", []) if str(x).strip()]
+    if act == "clear":
+        hist = []
+    elif act == "delete" and q:
+        hist = [x for x in hist if x.lower() != q.lower()]
+    elif act == "add" and q:
+        hist = [q] + [x for x in hist if x.lower() != q.lower()]
+        hist = hist[:25]
+    sync_db["users"].update_one({"_id": uid}, {"$set": {"search_history": hist}}, upsert=True)
+    return jsonify({"status": "success", "history": hist})
 
 @web.route('/api/action', methods=['POST'])
 def handle_actions():
-    d = request.json; act, uid, fid = d.get('action'), d.get('uid'), d.get('file_id')
-    if act == "history": sync_db["users"].update_one({"_id": uid}, {"$addToSet": {"history": fid}}, upsert=True)
-    elif act == "clear_history": sync_db["users"].update_one({"_id": uid}, {"$set": {"history": []}}, upsert=True); return jsonify({"status": "success"})
+    d = request.json or {}
+    act, uid, fid = d.get('action'), d.get('uid'), d.get('file_id')
+    if act == "history":
+        sync_db["users"].update_one({"_id": uid}, {"$addToSet": {"history": fid}}, upsert=True)
+    elif act == "clear_history":
+        sync_db["users"].update_one({"_id": uid}, {"$set": {"history": []}}, upsert=True)
+        return jsonify({"status": "success"})
     elif act == "favorite":
         u = sync_db["users"].find_one({"_id": uid}) or {}
-        if fid in u.get("favorites", []): sync_db["users"].update_one({"_id": uid}, {"$pull": {"favorites": fid}}); return jsonify({"status": "success", "saved": False})
-        sync_db["users"].update_one({"_id": uid}, {"$addToSet": {"favorites": fid}}, upsert=True); return jsonify({"status": "success", "saved": True})
+        if fid in u.get("favorites", []):
+            sync_db["users"].update_one({"_id": uid}, {"$pull": {"favorites": fid}})
+            return jsonify({"status": "success", "saved": False})
+        sync_db["users"].update_one({"_id": uid}, {"$addToSet": {"favorites": fid}}, upsert=True)
+        return jsonify({"status": "success", "saved": True})
     elif act == "like":
         for dbx in get_extra_dbs_sync():
             if dbx["files"].update_one({"_id": fid}, {"$addToSet": {"likes": uid}}).modified_count > 0:
@@ -5217,7 +5870,23 @@ def handle_actions():
                             break
                 return jsonify({"status": "success"})
     elif act == "comment":
-        cmt = {"uid": uid, "text": d.get("text"), "time": datetime.now().strftime("%Y-%m-%d %H:%M")}
+        txt = (d.get("text") or "").strip()[:500]
+        if not txt:
+            return jsonify({"status": "error", "msg": "Empty comment"})
+        u_doc = sync_db["users"].find_one({"_id": uid}, {"name": 1, "photo_url": 1}) if uid else {}
+        full_name = (d.get("full_name") or (u_doc or {}).get("name") or f"User {uid}").strip()
+        photo_url = (d.get("photo_url") or (u_doc or {}).get("photo_url") or "").strip()
+        if uid:
+            upd = {"name": full_name}
+            if photo_url: upd["photo_url"] = photo_url
+            sync_db["users"].update_one({"_id": uid}, {"$set": upd}, upsert=True)
+        cmt = {
+            "uid": uid,
+            "full_name": full_name,
+            "photo_url": photo_url or f"/api/avatar/{uid}?n={quote(full_name[:12])}",
+            "text": txt,
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M")
+        }
         for dbx in get_extra_dbs_sync():
             if dbx["files"].update_one({"_id": fid}, {"$push": {"comments": cmt}}).modified_count > 0:
                 if HOME_DATA_CACHE["data"] and HOME_DATA_CACHE["data"].get("files"):
@@ -5232,11 +5901,69 @@ def handle_actions():
 def build_user_state_dict(user_id):
     u = sync_db["users"].find_one({"_id": user_id}); is_p, exp = False, None
     if u and u.get("premium_until") and u["premium_until"] > datetime.now(): is_p, exp = True, get_expiry_str(u["premium_until"])
-    return {"balance": u.get("balance", 0) if u else 0, "is_premium": is_p, "expiry": exp, "history": u.get("history", []) if u else [], "favorites": u.get("favorites", []) if u else [], "unlocked_files": u.get("unlocked_files", {}) if u else {}}
+    return {
+        "balance": u.get("balance", 0) if u else 0,
+        "is_premium": is_p,
+        "expiry": exp,
+        "history": u.get("history", []) if u else [],
+        "favorites": u.get("favorites", []) if u else [],
+        "search_history": u.get("search_history", []) if u else [],
+        "unlocked_files": u.get("unlocked_files", {}) if u else {}
+    }
 
-@web.route('/api/user/<int:user_id>')
+@web.route('/api/user/<int:user_id>', methods=['GET', 'POST'])
 def get_user(user_id):
+    if request.method == 'POST':
+        d = request.json or {}
+        upd = {}
+        if d.get("full_name"): upd["name"] = str(d["full_name"]).strip()
+        if d.get("photo_url"): upd["photo_url"] = str(d["photo_url"]).strip()
+        if upd:
+            sync_db["users"].update_one({"_id": user_id}, {"$set": upd}, upsert=True)
     return jsonify(build_user_state_dict(user_id))
+
+@web.route('/api/file/<file_id>')
+def api_file_details(file_id):
+    for dbx in get_extra_dbs_sync():
+        doc = dbx["files"].find_one({"_id": file_id}, {"branded_covers": 0, "non_video_fids": 0, "file_id": 0, "tg_thumb_id": 0})
+        if doc:
+            return jsonify({
+                "status": "success",
+                "likes": doc.get("likes", []),
+                "views": doc.get("views", 0),
+                "ratings": doc.get("ratings", []),
+                "comments": doc.get("comments", [])
+            })
+    return jsonify({"status": "error"})
+
+@web.route('/api/catalog')
+def api_catalog():
+    p = _fetch_home_payload()
+    tp = request.args.get("type", "all").strip().lower()
+    yr = request.args.get("year", "All").strip()
+    years_set = set()
+    items = []
+    for f in p["files"]:
+        if is_doc_adult(f):
+            continue
+        if tp == "movie" and f.get("type") == "series": continue
+        if tp == "series" and f.get("type") != "series": continue
+        y_int = extract_year_int(f)
+        y_str = str(y_int) if y_int > 0 else "Other"
+        years_set.add(y_str)
+        if yr != "All" and y_str != yr:
+            continue
+        items.append({
+            "_id": f["_id"],
+            "title": f.get("title", ""),
+            "name": f.get("name") or f.get("title", ""),
+            "year": y_str,
+            "type": f.get("type", "movie"),
+            "languages": get_doc_all_languages(f)
+        })
+    sorted_years = sorted([y for y in years_set if y.isdigit()], key=lambda x: int(x), reverse=True)
+    if "Other" in years_set: sorted_years.append("Other")
+    return jsonify({"years": sorted_years, "items": items})
 
 @web.route('/api/home_data')
 def api_home_data():
@@ -5264,7 +5991,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 html,body{background:#0b0d17;margin:0;min-height:100vh}
 body{color:#111;font-family:'Hind Siliguri',system-ui,-apple-system,sans-serif;padding-bottom:94px}
 body.ready{background:#f4f5f7}
-#app-splash{position:fixed;inset:0;z-index:999999;background:radial-gradient(circle at top,#1f1638,#0b0d17 70%);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;transition:opacity .28s ease}
+#app-splash{position:fixed;inset:0;z-index:999999;background:radial-gradient(circle at top,#1f1638,#0b0d17 70%);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;transition:opacity .25s ease}
 #app-splash.hide{opacity:0;pointer-events:none}
 .spl-ring{width:96px;height:96px;border-radius:26px;padding:3px;background:linear-gradient(135deg,#ff4d4d,#7c3aed,#06b6d4);box-shadow:0 12px 35px rgba(124,58,237,.45);animation:floatLogo 1.8s ease-in-out infinite;margin-bottom:14px}
 .spl-ring img{width:100%;height:100%;border-radius:23px;object-fit:cover;display:block;background:#141624}
@@ -5274,78 +6001,87 @@ body.ready{background:#f4f5f7}
 @keyframes splMove{0%{transform:translateX(-110%)}100%{transform:translateX(260%)}}
 @keyframes btnShine{0%{left:-120%}100%{left:150%}}
 @keyframes gradFlow{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
-@keyframes fadeInSlide{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
-@keyframes popIn{from{opacity:0;transform:scale(.88)}to{opacity:1;transform:scale(1)}}
-@keyframes pulseGlow{0%,100%{box-shadow:0 0 0 0 rgba(108,92,231,.45),0 0 12px rgba(236,72,153,.28)}50%{box-shadow:0 0 0 8px rgba(108,92,231,0),0 0 18px rgba(6,182,212,.45)}}
-@keyframes posterGlow{0%{box-shadow:0 4px 16px rgba(124,58,237,.28),0 0 0 1.5px rgba(124,58,237,.45)}50%{box-shadow:0 6px 22px rgba(236,72,153,.35),0 0 0 1.5px rgba(6,182,212,.65)}100%{box-shadow:0 4px 16px rgba(124,58,237,.28),0 0 0 1.5px rgba(124,58,237,.45)}}
-@keyframes detPosterNeon{0%{box-shadow:0 0 22px rgba(124,58,237,.6),0 0 38px rgba(236,72,153,.35),inset 0 0 12px rgba(6,182,212,.3)}50%{box-shadow:0 0 28px rgba(6,182,212,.75),0 0 44px rgba(124,58,237,.45),inset 0 0 16px rgba(236,72,153,.35)}100%{box-shadow:0 0 22px rgba(124,58,237,.6),0 0 38px rgba(236,72,153,.35),inset 0 0 12px rgba(6,182,212,.3)}}
-@keyframes neonBtnGlow{0%,100%{box-shadow:0 4px 15px rgba(108,92,231,.48),0 0 14px rgba(236,72,153,.35)}50%{box-shadow:0 4px 20px rgba(6,182,212,.58),0 0 18px rgba(124,58,237,.55)}}
-@keyframes neonTextGlow{0%,100%{text-shadow:0 0 10px rgba(124,58,237,.28),0 0 18px rgba(236,72,153,.2)}50%{text-shadow:0 0 14px rgba(6,182,212,.45),0 0 22px rgba(124,58,237,.35)}}
-@keyframes floatLogo{0%,100%{transform:translateY(0) scale(1)}50%{transform:translateY(-5px) scale(1.04)}}
+@keyframes fadeInSlide{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+@keyframes popIn{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:scale(1)}}
+@keyframes pulseGlow{0%,100%{box-shadow:0 0 0 0 rgba(108,92,231,.4),0 0 10px rgba(236,72,153,.24)}50%{box-shadow:0 0 0 6px rgba(108,92,231,0),0 0 14px rgba(6,182,212,.38)}}
+@keyframes posterGlow{0%{box-shadow:0 4px 14px rgba(124,58,237,.24),0 0 0 1.5px rgba(124,58,237,.4)}50%{box-shadow:0 6px 18px rgba(236,72,153,.3),0 0 0 1.5px rgba(6,182,212,.55)}100%{box-shadow:0 4px 14px rgba(124,58,237,.24),0 0 0 1.5px rgba(124,58,237,.4)}}
+@keyframes detPosterNeon{0%{box-shadow:0 0 20px rgba(124,58,237,.55),0 0 34px rgba(236,72,153,.3)}50%{box-shadow:0 0 24px rgba(6,182,212,.68),0 0 38px rgba(124,58,237,.4)}100%{box-shadow:0 0 20px rgba(124,58,237,.55),0 0 34px rgba(236,72,153,.3)}}
+@keyframes neonBtnGlow{0%,100%{box-shadow:0 4px 12px rgba(108,92,231,.42)}50%{box-shadow:0 4px 16px rgba(6,182,212,.5)}}
+@keyframes neonTextGlow{0%,100%{text-shadow:0 0 8px rgba(124,58,237,.24)}50%{text-shadow:0 0 12px rgba(6,182,212,.4)}}
+@keyframes floatLogo{0%,100%{transform:translateY(0) scale(1)}50%{transform:translateY(-4px) scale(1.03)}}
 @keyframes spinRing{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
 @keyframes dotBlink{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.75)}}
-@keyframes navPop{0%{transform:translateY(0) scale(1)}50%{transform:translateY(-4px) scale(1.18)}100%{transform:translateY(-1px) scale(1.06)}}
+@keyframes navPop{0%{transform:translateY(0) scale(1)}50%{transform:translateY(-4px) scale(1.16)}100%{transform:translateY(-1px) scale(1.05)}}
 @keyframes rippleAnim{to{transform:scale(4);opacity:0}}
 @keyframes gentleBob{0%,100%{transform:translateY(0)}50%{transform:translateY(-2px)}}
 
-.anim-btn,button,.cat-pill,.lang-pill,.watch-pill,.q-btn,.s-tab,.btn-p,.unlock-opt,.p-like,.p-dl,.p-save,.tut-btn,.back-btn,.shr-c,.tut-lang-pill,.lang-big-btn,.tut-tg-btn{
-  transition:transform .18s cubic-bezier(.34,1.56,.64,1),box-shadow .22s ease,background .25s ease;
+.anim-btn,button,.cat-pill,.lang-pill,.watch-pill,.q-btn,.s-tab,.btn-p,.unlock-opt,.p-like,.p-dl,.p-save,.tut-btn,.back-btn,.shr-c,.tut-lang-pill,.lang-big-btn,.tut-tg-btn,.ui-lang-b{
+  transition:transform .16s cubic-bezier(.34,1.56,.64,1),box-shadow .2s ease,background .2s ease;
   position:relative;overflow:hidden;
 }
 button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:active,.q-btn:active,.s-tab:active,.btn-p:active,.unlock-opt:active,.p-like:active,.p-dl:active,.p-save:active,.tut-btn:active,.tut-lang-pill:active,.lang-big-btn:active,.tut-tg-btn:active{
-  transform:scale(.92)!important;
+  transform:scale(.93)!important;
 }
 .btn-p,.q-btn,.p-dl,.unlock-opt,.watch-pill,.tut-btn,.tut-tg-btn{animation:gradFlow 3.5s ease infinite,neonBtnGlow 3s ease-in-out infinite}
-.btn-p::after,.q-btn::after,.p-dl::after,.unlock-opt::after,.watch-pill::after,.tut-btn::after,.tut-tg-btn::after,.cat-pill.active::after,.p-like::after,.p-save::after,.s-tab.active::after,.lang-big-btn.active::after,.back-btn::after,.shr-c::after{
-  content:"";position:absolute;top:0;left:-120%;width:55%;height:100%;
-  background:linear-gradient(90deg,transparent,rgba(255,255,255,.45),transparent);
-  transform:skewX(-20deg);animation:btnShine 2.5s infinite ease-in-out;pointer-events:none;
-}
-.ripple-fx{position:absolute;border-radius:50%;background:rgba(255,255,255,.45);transform:scale(0);animation:rippleAnim .5s linear;pointer-events:none}
+.ripple-fx{position:absolute;border-radius:50%;background:rgba(255,255,255,.45);transform:scale(0);animation:rippleAnim .45s linear;pointer-events:none}
 
-.top-header{position:sticky;top:0;z-index:90;background:#fff;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;box-shadow:0 2px 12px rgba(124,58,237,.12)}
-.brand{display:flex;align-items:center;gap:7px;font-size:18.5px;font-weight:700}
-.hdr-logo{width:30px;height:30px;border-radius:9px;object-fit:cover;box-shadow:0 2px 10px rgba(124,58,237,.35);animation:gentleBob 3s ease-in-out infinite}
-.brand-badge{background:linear-gradient(90deg,#d90429,#ef233c,#ff4d6d);background-size:200% 200%;animation:gradFlow 4s ease infinite;color:#fff;font-size:12px;padding:2px 8px;border-radius:6px}
-.hdr-r{display:flex;align-items:center;gap:8px}.coin-pill{background:#fff3cd;color:#856404;border:1px solid #ffeeba;padding:4px 10px;border-radius:16px;font-size:12.5px;font-weight:700;animation:pulseGlow 2.8s infinite}
-.r-search{width:36px;height:36px;border-radius:50%;position:relative;display:flex;align-items:center;justify-content:center;cursor:pointer}
-.r-search::before,.float-search::before{content:"";position:absolute;inset:0;border-radius:50%;background:conic-gradient(#ff4d4d,#ffb703,#00d4ff,#6c5ce7,#ff4d4d);animation:spinRing 3.5s linear infinite}
-.r-search-in{position:relative;z-index:2;width:30px;height:30px;background:#fff;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:14px}
+.top-header{position:sticky;top:0;z-index:90;background:#fff;padding:8px 12px;display:flex;justify-content:space-between;align-items:center;gap:6px;box-shadow:0 2px 12px rgba(124,58,237,.12)}
+.brand{display:flex;align-items:center;gap:6px;font-size:17px;font-weight:700;min-width:0}
+.hdr-logo{width:28px;height:28px;border-radius:8px;object-fit:cover;box-shadow:0 2px 8px rgba(124,58,237,.3);flex-shrink:0}
+.brand-badge{background:linear-gradient(90deg,#d90429,#ef233c,#ff4d6d);background-size:200% 200%;color:#fff;font-size:11px;padding:2px 7px;border-radius:6px}
+.hdr-r{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.ui-lang-sw{display:flex;background:#f1f5f9;border-radius:14px;padding:2px;border:1px solid #e2e8f0}
+.ui-lang-b{border:none;background:transparent;color:#475569;font-size:10.5px;font-weight:700;padding:3px 6px;border-radius:11px;cursor:pointer;white-space:nowrap}
+.ui-lang-b.active{background:linear-gradient(90deg,#4f46e5,#7c3aed);color:#fff;box-shadow:0 2px 6px rgba(79,70,229,.35)}
+.coin-pill{background:#fff3cd;color:#856404;border:1px solid #ffeeba;padding:3px 8px;border-radius:14px;font-size:11.5px;font-weight:700;white-space:nowrap}
+.r-search{width:34px;height:34px;border-radius:50%;position:relative;display:flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0}
+.r-search::before,.float-search::before{content:"";position:absolute;inset:0;border-radius:50%;background:conic-gradient(#ff4d4d,#ffb703,#00d4ff,#6c5ce7,#ff4d4d);animation:spinRing 4s linear infinite}
+.r-search-in{position:relative;z-index:2;width:28px;height:28px;background:#fff;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:13px}
 .float-search{position:fixed;bottom:82px;right:14px;z-index:95;width:46px;height:46px;border-radius:50%;display:flex;align-items:center;justify-content:center;box-shadow:0 6px 20px rgba(124,58,237,.35);cursor:pointer}
 .float-search .r-search-in{width:38px;height:38px;font-size:16px}
 
-.live-bar{background:linear-gradient(90deg,#4b39ef,#7c3aed,#ec4899);background-size:200% 200%;animation:gradFlow 6s ease infinite;color:#fff;display:flex;align-items:center;height:34px;overflow:hidden}
+.live-bar{background:linear-gradient(90deg,#4b39ef,#7c3aed,#ec4899);background-size:200% 200%;animation:gradFlow 6s ease infinite;color:#fff;display:flex;align-items:center;height:32px;overflow:hidden}
 .live-pill{display:flex;align-items:center;gap:5px;padding:0 10px;font-size:11px;font-weight:700;background:rgba(0,0,0,.25);height:100%;white-space:nowrap}
 .live-dot{width:8px;height:8px;background:#ff3b30;border-radius:50%;animation:dotBlink 1s infinite}.marquee-wrap{flex:1;overflow:hidden;white-space:nowrap}
-.marquee-txt{display:inline-block;padding-left:100%;font-size:12.5px;animation:scr 18s linear infinite}@keyframes scr{0%{transform:translateX(0)}100%{transform:translateX(-100%)}}
-.search-box-wrap{display:none;padding:10px 14px;background:#fff;border-bottom:1px solid #eee}.search-box-wrap.open{display:block;animation:fadeInSlide .22s ease}
+.marquee-txt{display:inline-block;padding-left:100%;font-size:12px;animation:scr 18s linear infinite}@keyframes scr{0%{transform:translateX(0)}100%{transform:translateX(-100%)}}
+
+.search-box-wrap{display:none;padding:10px 14px;background:#fff;border-bottom:1px solid #e2e8f0}.search-box-wrap.open{display:block;animation:fadeInSlide .2s ease}
+.s-inp-row{display:flex;gap:8px;align-items:center}
 .s-input{width:100%;padding:10px 14px;border-radius:12px;border:1.5px solid #e2e8f0;background:#f8fafc;font-size:14px;outline:none;color:#111}
+.sh-wrap{margin-top:8px;display:none}
+.sh-hdr{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:#64748b;font-weight:700;margin-bottom:6px}
+.sh-clr{background:#fee2e2;color:#dc2626;border:none;border-radius:10px;padding:2px 8px;font-size:11px;font-weight:700;cursor:pointer}
+.sh-chips{display:flex;flex-wrap:wrap;gap:6px}
+.sh-chip{display:inline-flex;align-items:center;gap:6px;background:#f1f5f9;border:1px solid #cbd5e1;color:#334155;padding:4px 10px;border-radius:14px;font-size:12px;font-weight:600;cursor:pointer}
+.sh-del{background:#cbd5e1;color:#1e293b;border:none;width:16px;height:16px;border-radius:50%;font-size:10px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;line-height:1}
 
-.cat-scroll{display:flex;flex-wrap:nowrap;gap:8px;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;touch-action:pan-x;padding:10px 14px 5px 14px;scrollbar-width:none}
+.cat-scroll{display:flex;flex-wrap:nowrap;gap:8px;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;touch-action:pan-x;padding:8px 14px 4px 14px;scrollbar-width:none}
 .cat-scroll::-webkit-scrollbar{display:none}
-.cat-pill{flex:0 0 auto;width:max-content;background:#fff;color:#333;padding:7px 15px;border-radius:20px;font-size:13px;font-weight:600;white-space:nowrap;cursor:pointer;box-shadow:0 2px 8px rgba(124,58,237,.1);border:1px solid #e2e8f0}
-.cat-pill.active{background:linear-gradient(90deg,#ff512f,#dd2476,#ff512f);background-size:200% 200%;animation:gradFlow 3s ease infinite,neonBtnGlow 3s infinite;color:#fff;border-color:transparent}
-.cat-pill.adult{background:linear-gradient(90deg,#5e0b2b,#9d174d);color:#fff;border-color:transparent;box-shadow:0 3px 12px rgba(157,23,77,.35)}
-.lang-pill{flex:0 0 auto;width:max-content;background:#eef2ff;color:#4338ca;padding:5px 13px;border-radius:14px;font-size:12px;font-weight:600;white-space:nowrap;cursor:pointer;box-shadow:0 2px 6px rgba(67,56,202,.12)}
-.lang-pill.active{background:linear-gradient(90deg,#4338ca,#6366f1,#ec4899);background-size:200% 200%;animation:gradFlow 3s ease infinite;color:#fff;box-shadow:0 3px 12px rgba(99,102,241,.38)}
+.cat-pill{flex:0 0 auto;width:max-content;background:#fff;color:#333;padding:6px 14px;border-radius:20px;font-size:12.5px;font-weight:600;white-space:nowrap;cursor:pointer;box-shadow:0 2px 6px rgba(124,58,237,.08);border:1px solid #e2e8f0}
+.cat-pill.active{background:linear-gradient(90deg,#ff512f,#dd2476,#ff512f);background-size:200% 200%;color:#fff;border-color:transparent}
+.cat-pill.adult{background:linear-gradient(90deg,#5e0b2b,#9d174d);color:#fff;border-color:transparent}
+.lang-pill{flex:0 0 auto;width:max-content;background:#eef2ff;color:#4338ca;padding:5px 12px;border-radius:14px;font-size:11.5px;font-weight:600;white-space:nowrap;cursor:pointer}
+.lang-pill.active{background:linear-gradient(90deg,#4338ca,#6366f1,#ec4899);color:#fff}
 
-.page{display:none}.page.active{display:block;animation:fadeInSlide .26s ease}
-.sec-head{padding:10px 14px 6px 14px;font-size:15.5px;font-weight:700;display:flex;justify-content:space-between;align-items:center}
+.catalog-bar{padding:4px 14px 4px 14px;display:flex;gap:8px;align-items:center}
+.catalog-open-btn{flex:1;background:linear-gradient(90deg,#0f172a,#312e81,#4f46e5);color:#fff;border:none;border-radius:14px;padding:9px 14px;font-size:12.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:space-between;box-shadow:0 4px 12px rgba(49,46,129,.25)}
+
+.page{display:none}.page.active{display:block;animation:fadeInSlide .22s ease}
+.sec-head{padding:10px 14px 6px 14px;font-size:15px;font-weight:700;display:flex;justify-content:space-between;align-items:center}
 .pin-scroll{display:flex;flex-wrap:nowrap;gap:10px;overflow-x:auto;-webkit-overflow-scrolling:touch;touch-action:pan-x;padding:4px 14px 12px 14px;scrollbar-width:none}.pin-scroll::-webkit-scrollbar{display:none}
-.pin-card{flex:0 0 auto;min-width:168px;max-width:168px;cursor:pointer;transition:transform .2s ease;animation:fadeInSlide .3s ease}.pin-card:active{transform:scale(.94)}
-.pin-img-w{position:relative;width:100%;aspect-ratio:16/9;border-radius:12px;overflow:hidden;background:#141624;animation:posterGlow 3.6s ease-in-out infinite}.pin-img-w img{width:100%;height:100%;object-fit:cover;display:block;transition:filter .35s ease,transform .35s ease}
-.pin-tag{position:absolute;top:6px;left:6px;z-index:4;background:linear-gradient(90deg,#ff512f,#dd2476);color:#fff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:10px;box-shadow:0 2px 6px rgba(0,0,0,.35)}
+.pin-card{flex:0 0 auto;min-width:166px;max-width:166px;cursor:pointer}.pin-card:active{transform:scale(.95)}
+.pin-img-w{position:relative;width:100%;aspect-ratio:16/9;border-radius:12px;overflow:hidden;background:#141624;box-shadow:0 4px 14px rgba(124,58,237,.22)}.pin-img-w img{width:100%;height:100%;object-fit:cover;display:block}
+.pin-tag{position:absolute;top:6px;left:6px;z-index:4;background:linear-gradient(90deg,#ff512f,#dd2476);color:#fff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:10px}
 .pin-views{position:absolute;bottom:6px;right:6px;z-index:4;background:rgba(0,0,0,.74);color:#fff;font-size:10px;padding:2px 6px;border-radius:8px}
 .pin-t{font-size:12.5px;font-weight:600;margin-top:5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 
-.feed-wrap{padding:4px 14px}.feed-card{background:#fff;border-radius:16px;margin-bottom:15px;overflow:hidden;border:1.5px solid transparent;background-image:linear-gradient(#fff,#fff),linear-gradient(120deg,#7c3aed,#ec4899,#06b6d4,#7c3aed);background-origin:border-box;background-clip:content-box,border-box;background-size:200% 200%;animation:fadeInSlide .3s ease,posterGlow 4s ease-in-out infinite;cursor:pointer;transition:transform .22s ease}
-.feed-card:active{transform:scale(.96)}
-.feed-img-w{position:relative;width:100%;aspect-ratio:16/9;background:#141624;overflow:hidden}.feed-img-w img{width:100%;height:100%;object-fit:cover;display:block;transition:filter .35s ease,transform .35s ease}
-.feed-img-w::after,.pin-img-w::after,.det-img-w::after{content:"";position:absolute;inset:0;background:linear-gradient(115deg,transparent 30%,rgba(255,255,255,.16) 50%,transparent 70%);transform:translateX(-120%);animation:btnShine 4s infinite ease-in-out;pointer-events:none;z-index:2}
-.b-new{position:absolute;top:10px;left:10px;z-index:4;background:linear-gradient(90deg,#2979ff,#00b0ff);color:#fff;font-size:11px;font-weight:700;padding:3px 9px;border-radius:8px;box-shadow:0 2px 8px rgba(0,176,255,.4)}.b-type{position:absolute;top:10px;right:10px;z-index:4;background:rgba(0,0,0,.78);color:#fff;font-size:10.5px;padding:3px 8px;border-radius:8px;border:1px solid rgba(255,255,255,.18)}
-.feed-body{padding:10px 12px 12px 12px}.feed-title{font-size:15px;font-weight:700;margin-bottom:3px}.feed-meta{font-size:12px;color:#777;display:flex;justify-content:space-between;gap:8px}
+.feed-wrap{padding:4px 14px}.feed-card{background:#fff;border-radius:16px;margin-bottom:14px;overflow:hidden;border:1.5px solid rgba(124,58,237,.28);box-shadow:0 4px 14px rgba(124,58,237,.12);cursor:pointer;content-visibility:auto;contain-intrinsic-size:260px}
+.feed-card:active{transform:scale(.97)}
+.feed-img-w{position:relative;width:100%;aspect-ratio:16/9;background:#141624;overflow:hidden}.feed-img-w img{width:100%;height:100%;object-fit:cover;display:block;transition:filter .3s ease}
+.b-new{position:absolute;top:10px;left:10px;z-index:4;background:linear-gradient(90deg,#2979ff,#00b0ff);color:#fff;font-size:11px;font-weight:700;padding:3px 9px;border-radius:8px}.b-type{position:absolute;top:10px;right:10px;z-index:4;background:rgba(0,0,0,.78);color:#fff;font-size:10.5px;padding:3px 8px;border-radius:8px;border:1px solid rgba(255,255,255,.18)}
+.feed-body{padding:10px 12px 12px 12px}.feed-title{font-size:15px;font-weight:700;margin-bottom:3px}.feed-meta{font-size:12px;color:#64748b;display:flex;justify-content:space-between;gap:8px}
 .car-wrap{display:flex;flex-wrap:nowrap;gap:12px;overflow-x:auto;-webkit-overflow-scrolling:touch;padding:4px 0 12px 0;scrollbar-width:none}.car-wrap::-webkit-scrollbar{display:none}
-.p-slide{flex:0 0 auto;min-width:78%;background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 4px 16px rgba(124,58,237,.16);border:1.5px solid rgba(124,58,237,.35)}.p-slide img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block}.p-slide-b{padding:10px 12px}
+.p-slide{flex:0 0 auto;min-width:78%;background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 4px 14px rgba(124,58,237,.14);border:1.5px solid rgba(124,58,237,.3)}.p-slide img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block}.p-slide-b{padding:10px 12px}
 .watch-pill{background:linear-gradient(90deg,#e63946,#d90429,#ff4d6d);background-size:200% 200%;color:#fff;border:none;padding:7px 17px;border-radius:20px;font-size:12.5px;font-weight:700;cursor:pointer}
 
 .brand-mark{
@@ -5355,23 +6091,25 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
   background:rgba(10,12,24,0.82);backdrop-filter:blur(6px);
   border:1px solid rgba(255,215,0,0.72);
   color:#fff;font-size:10.5px;font-weight:800;letter-spacing:0.4px;
-  box-shadow:0 2px 14px rgba(0,0,0,0.55),0 0 14px rgba(124,58,237,0.55);
-  pointer-events:none;
+  box-shadow:0 2px 12px rgba(0,0,0,0.5);pointer-events:none;
 }
-.brand-mark::before{
-  content:"";width:6px;height:6px;border-radius:50%;
-  background:linear-gradient(135deg,#ff4d4d,#ffb703);
-  box-shadow:0 0 8px #ffb703;
-}
+.brand-mark::before{content:"";width:6px;height:6px;border-radius:50%;background:linear-gradient(135deg,#ff4d4d,#ffb703);box-shadow:0 0 8px #ffb703}
 .adult-blur{filter:blur(22px) brightness(0.72)!important;transform:scale(1.08)!important}
-.blur-ov{
-  position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;
-  background:rgba(15,10,25,0.38);color:#fff;text-align:center;padding:10px;cursor:pointer;
-}
-.blur-ov span{
-  background:linear-gradient(90deg,#be123c,#9333ea);padding:6px 14px;border-radius:20px;font-size:12px;font-weight:700;
-  box-shadow:0 4px 15px rgba(190,18,60,.45);border:1px solid rgba(255,255,255,.35);
-}
+.blur-ov{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;background:rgba(15,10,25,0.38);color:#fff;text-align:center;padding:10px;cursor:pointer}
+.blur-ov span{background:linear-gradient(90deg,#be123c,#9333ea);padding:6px 14px;border-radius:20px;font-size:12px;font-weight:700;border:1px solid rgba(255,255,255,.35)}
+
+/* === YEAR-WISE NO-POSTER CATALOG BOXES === */
+.cat-box-list{padding:8px 14px;display:flex;flex-direction:column;gap:9px}
+.cat-item-box{background:#fff;border-radius:14px;padding:12px 14px;border:1.5px solid rgba(99,102,241,.25);box-shadow:0 2px 10px rgba(79,70,229,.08);display:flex;justify-content:space-between;align-items:center;gap:10px;cursor:pointer;content-visibility:auto;contain-intrinsic-size:66px}
+.cat-item-box:active{transform:scale(.97)}
+.cat-item-title{font-size:14.5px;font-weight:700;color:#0f172a;margin-bottom:4px}
+.cat-item-meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:11.5px}
+.cat-yr-b{background:#eef2ff;color:#4338ca;padding:2px 8px;border-radius:8px;font-weight:700}
+.cat-tp-b{background:#f1f5f9;color:#334155;padding:2px 8px;border-radius:8px;font-weight:700}
+.cat-ln-b{background:#ecfdf5;color:#047857;padding:2px 8px;border-radius:8px;font-weight:700}
+
+/* === NOT FOUND REQUEST BOX === */
+.notfound-card{background:#fff;border-radius:18px;padding:20px 16px;text-align:center;border:1.5px solid #e2e8f0;box-shadow:0 4px 16px rgba(0,0,0,.06);margin:10px 0}
 
 /* === DETAILS PAGE NEON LIGHTING & GLOW === */
 .det-hdr{background:linear-gradient(90deg,#ffffff,#f5f3ff,#ffffff);padding:12px 14px;display:flex;align-items:center;gap:12px;border-bottom:1.5px solid rgba(124,58,237,.28);box-shadow:0 4px 18px rgba(124,58,237,.18);position:sticky;top:0;z-index:95}
@@ -5385,53 +6123,54 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 .d-tags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
 .d-tag{background:linear-gradient(135deg,#eef2ff,#fdf2f8);color:#4338ca;border:1px solid rgba(124,58,237,.3);padding:4px 11px;border-radius:12px;font-size:11.5px;font-weight:700;box-shadow:0 2px 10px rgba(124,58,237,.18)}
 .stats-r{display:flex;justify-content:space-around;align-items:center;padding:11px 6px;border-radius:16px;background:linear-gradient(180deg,#faf5ff,#ffffff);border:1.5px solid rgba(124,58,237,.25);box-shadow:0 4px 16px rgba(124,58,237,.14);margin-bottom:12px}
-.stat-i{text-align:center;font-size:12px;color:#64748b;font-weight:600}.stat-i b{display:block;font-size:16px;color:#4f46e5;text-shadow:0 0 10px rgba(99,102,241,.35)}
-.shr-c{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,#eef2ff,#e0e7ff);color:#4f46e5;border:1.5px solid #818cf8;font-size:17px;cursor:pointer;animation:pulseGlow 2.4s infinite;box-shadow:0 0 14px rgba(99,102,241,.45)}
-.tip-ban{background:linear-gradient(90deg,#fffbeb,#fef3c7,#fffbeb);border:1.5px solid #f59e0b;color:#92400e;padding:10px 12px;border-radius:12px;font-size:13px;font-weight:700;text-align:center;margin-bottom:12px;box-shadow:0 0 15px rgba(245,158,11,.28);text-shadow:0 0 8px rgba(245,158,11,.2)}
-.tut-btn{display:block;margin:0 auto 12px auto;background:linear-gradient(90deg,#2563eb,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border:1.5px solid rgba(255,255,255,.35);padding:10px 22px;border-radius:24px;font-size:13.5px;font-weight:700;cursor:pointer;text-shadow:0 0 10px rgba(255,255,255,.45)}
+.stat-i{text-align:center;font-size:12px;color:#64748b;font-weight:600}.stat-i b{display:block;font-size:16px;color:#4f46e5}
+.shr-c{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,#eef2ff,#e0e7ff);color:#4f46e5;border:1.5px solid #818cf8;font-size:17px;cursor:pointer;animation:pulseGlow 2.4s infinite}
+.tip-ban{background:linear-gradient(90deg,#fffbeb,#fef3c7,#fffbeb);border:1.5px solid #f59e0b;color:#92400e;padding:10px 12px;border-radius:12px;font-size:13px;font-weight:700;text-align:center;margin-bottom:12px}
+.tut-btn{display:block;margin:0 auto 12px auto;background:linear-gradient(90deg,#2563eb,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border:1.5px solid rgba(255,255,255,.35);padding:10px 22px;border-radius:24px;font-size:13.5px;font-weight:700;cursor:pointer}
 .tut-box{display:none;margin:0 auto 14px auto;background:#0f172a;border-radius:14px;overflow:hidden;box-shadow:0 0 24px rgba(79,70,229,.45);position:relative;border:2px solid #6366f1}
 .tut-lang-row{display:flex;gap:6px;overflow-x:auto;padding:8px 10px;background:#1e293b;scrollbar-width:none}.tut-lang-row::-webkit-scrollbar{display:none}
 .tut-lang-pill{flex:0 0 auto;background:#334155;color:#e2e8f0;border:1px solid #475569;padding:5px 12px;border-radius:16px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}
-.tut-lang-pill.active{background:linear-gradient(90deg,#06b6d4,#6366f1);color:#fff;border-color:transparent;box-shadow:0 0 12px rgba(6,182,212,.6)}
+.tut-lang-pill.active{background:linear-gradient(90deg,#06b6d4,#6366f1);color:#fff;border-color:transparent}
 .tut-box video{width:100%;max-height:250px;display:block;background:#000}
 .tut-status{color:#e2e8f0;font-size:12px;text-align:center;padding:6px;background:rgba(15,23,42,.9)}
-.tut-tg-btn{width:100%;border:none;background:linear-gradient(90deg,#0ea5e9,#2563eb,#7c3aed);background-size:200% 200%;color:#fff;padding:11px;font-size:13px;font-weight:700;cursor:pointer;text-shadow:0 0 8px rgba(255,255,255,.4)}
+.tut-tg-btn{width:100%;border:none;background:linear-gradient(90deg,#0ea5e9,#2563eb,#7c3aed);background-size:200% 200%;color:#fff;padding:11px;font-size:13px;font-weight:700;cursor:pointer}
 
 .act-r{display:flex;gap:10px;margin-bottom:14px}
-.p-like{flex:1;background:linear-gradient(135deg,#fff1f2,#ffe4e6);border:1.5px solid #fb7185;color:#e11d48;padding:11px;border-radius:25px;font-weight:700;cursor:pointer;box-shadow:0 0 14px rgba(244,63,94,.32);text-shadow:0 0 6px rgba(244,63,94,.2)}
-.p-dl{flex:1.25;background:linear-gradient(90deg,#4f46e5,#7c3aed,#06b6d4);background-size:200% 200%;border:1.5px solid rgba(255,255,255,.35);color:#fff;padding:11px;border-radius:25px;font-weight:700;cursor:pointer;text-shadow:0 0 10px rgba(255,255,255,.45)}
-.p-save{flex:1;background:linear-gradient(135deg,#fffbeb,#fef3c7);border:1.5px solid #fbbf24;color:#d97706;padding:11px;border-radius:25px;font-weight:700;cursor:pointer;box-shadow:0 0 14px rgba(245,158,11,.32);text-shadow:0 0 6px rgba(245,158,11,.2)}
-.sel-box{background:linear-gradient(180deg,#f8fafc,#f5f3ff);border:1.5px solid rgba(124,58,237,.35);border-radius:16px;padding:14px;margin-bottom:14px;box-shadow:0 0 18px rgba(124,58,237,.16)}
+.p-like{flex:1;background:linear-gradient(135deg,#fff1f2,#ffe4e6);border:1.5px solid #fb7185;color:#e11d48;padding:11px;border-radius:25px;font-weight:700;cursor:pointer}
+.p-dl{flex:1.25;background:linear-gradient(90deg,#4f46e5,#7c3aed,#06b6d4);background-size:200% 200%;border:1.5px solid rgba(255,255,255,.35);color:#fff;padding:11px;border-radius:25px;font-weight:700;cursor:pointer}
+.p-save{flex:1;background:linear-gradient(135deg,#fffbeb,#fef3c7);border:1.5px solid #fbbf24;color:#d97706;padding:11px;border-radius:25px;font-weight:700;cursor:pointer}
+.sel-box{background:linear-gradient(180deg,#f8fafc,#f5f3ff);border:1.5px solid rgba(124,58,237,.35);border-radius:16px;padding:14px;margin-bottom:14px}
 .q-grid{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.q-btn{background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border:1px solid rgba(255,255,255,.3);padding:10px 15px;border-radius:12px;font-size:13px;font-weight:700;cursor:pointer;text-shadow:0 0 8px rgba(255,255,255,.35)}
+.q-btn{background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border:1px solid rgba(255,255,255,.3);padding:10px 15px;border-radius:12px;font-size:13px;font-weight:700;cursor:pointer}
 .lang-sel-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:8px 0 12px 0}
 .lang-sel-grid.one{grid-template-columns:1fr}
-.lang-big-btn{background:#fff;border:2px solid #a5b4fc;color:#1e293b;padding:13px 12px;border-radius:14px;font-size:14.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:7px;box-shadow:0 0 14px rgba(99,102,241,.22)}
-.lang-big-btn.active{background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;animation:gradFlow 3s ease infinite,neonBtnGlow 3s infinite;color:#fff;border-color:transparent;text-shadow:0 0 8px rgba(255,255,255,.45)}
-.s-tab{flex:0 0 auto;width:max-content;background:#fff;border:1.5px solid #a5b4fc;color:#334155;padding:7px 14px;border-radius:10px;font-size:12.5px;font-weight:700;cursor:pointer;white-space:nowrap;box-shadow:0 2px 10px rgba(99,102,241,.16)}.s-tab.active{background:linear-gradient(90deg,#111827,#4f46e5,#7c3aed);color:#fff;border-color:#6366f1;box-shadow:0 0 16px rgba(79,70,229,.55);text-shadow:0 0 8px rgba(255,255,255,.4)}
-.ep-card{background:#fff;border:1.5px solid rgba(124,58,237,.25);border-radius:12px;padding:11px;margin-top:9px;box-shadow:0 3px 14px rgba(124,58,237,.12);animation:fadeInSlide .22s ease}
-.rate-c{background:linear-gradient(90deg,#fffbeb,#fef3c7);border:1.5px solid #fbbf24;border-radius:14px;padding:11px 14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;font-size:13px;font-weight:700;box-shadow:0 0 16px rgba(245,158,11,.24)}.star-b{font-size:22px;color:#cbd5e1;background:none;border:none;cursor:pointer;padding:0 2px}.star-b.lit{color:#f59e0b;text-shadow:0 0 10px rgba(245,158,11,.65)}
-.cmt-sec{background:#fff;margin-top:10px;padding:14px 16px 80px 16px;border-top:1.5px solid rgba(124,58,237,.18)}.cmt-sec h4{color:#4f46e5;text-shadow:0 0 8px rgba(99,102,241,.2)}
-.cmt-bar{position:fixed;bottom:0;left:0;width:100%;background:#fff;padding:10px 14px;border-top:1.5px solid rgba(124,58,237,.28);box-shadow:0 -4px 18px rgba(124,58,237,.16);display:none;gap:10px;z-index:120}.cmt-bar input{flex:1;background:#f1f5f9;border:1.5px solid #cbd5e1;border-radius:22px;padding:10px 16px;outline:none;font-size:14px}.cmt-bar button{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,#4f46e5,#ec4899);color:#fff;border:none;font-size:16px;cursor:pointer;box-shadow:0 0 14px rgba(124,58,237,.5)}
-.card-box{background:#fff;border-radius:16px;padding:16px;margin:12px 14px;box-shadow:0 3px 12px rgba(124,58,237,.08);border:1px solid #e2e8f0;animation:fadeInSlide .25s ease}.btn-p{width:100%;background:linear-gradient(90deg,#6c5ce7,#4f46e5,#ec4899);background-size:200% 200%;color:#fff;border:none;padding:11px;border-radius:12px;font-weight:700;font-size:14px;cursor:pointer}
+.lang-big-btn{background:#fff;border:2px solid #a5b4fc;color:#1e293b;padding:13px 12px;border-radius:14px;font-size:14.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:7px}
+.lang-big-btn.active{background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border-color:transparent}
+.s-tab{flex:0 0 auto;width:max-content;background:#fff;border:1.5px solid #a5b4fc;color:#334155;padding:7px 14px;border-radius:10px;font-size:12.5px;font-weight:700;cursor:pointer;white-space:nowrap}.s-tab.active{background:linear-gradient(90deg,#111827,#4f46e5,#7c3aed);color:#fff;border-color:#6366f1}
+.ep-card{background:#fff;border:1.5px solid rgba(124,58,237,.25);border-radius:12px;padding:11px;margin-top:9px}
+.rate-c{background:linear-gradient(90deg,#fffbeb,#fef3c7);border:1.5px solid #fbbf24;border-radius:14px;padding:11px 14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;font-size:13px;font-weight:700}.star-b{font-size:22px;color:#cbd5e1;background:none;border:none;cursor:pointer;padding:0 2px}.star-b.lit{color:#f59e0b}
+.cmt-sec{background:#fff;margin-top:10px;padding:14px 16px 80px 16px;border-top:1.5px solid rgba(124,58,237,.18)}.cmt-sec h4{color:#4f46e5}
+.cmt-row{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid #f1f5f9}
+.cmt-av{width:30px;height:30px;border-radius:50%;object-fit:cover;border:1.5px solid #c7d2fe;flex-shrink:0;background:#eef2ff}
+.cmt-uid{display:inline-block;background:#eef2ff;color:#4f46e5;font-size:10px;font-weight:700;padding:1px 6px;border-radius:8px;margin-left:4px}
+.cmt-bar{position:fixed;bottom:0;left:0;width:100%;background:#fff;padding:10px 14px;border-top:1.5px solid rgba(124,58,237,.28);display:none;gap:10px;z-index:120}.cmt-bar input{flex:1;background:#f1f5f9;border:1.5px solid #cbd5e1;border-radius:22px;padding:10px 16px;outline:none;font-size:14px}.cmt-bar button{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,#4f46e5,#ec4899);color:#fff;border:none;font-size:16px;cursor:pointer}
+.card-box{background:#fff;border-radius:16px;padding:16px;margin:12px 14px;box-shadow:0 3px 12px rgba(124,58,237,.08);border:1px solid #e2e8f0}.btn-p{width:100%;background:linear-gradient(90deg,#6c5ce7,#4f46e5,#ec4899);background-size:200% 200%;color:#fff;border:none;padding:11px;border-radius:12px;font-weight:700;font-size:14px;cursor:pointer}
 
 .tools-hero{text-align:center;padding:12px 14px 4px 14px}.tools-stats{display:flex;gap:10px;padding:10px 14px}.t-stat{flex:1;background:#fff;border-radius:16px;padding:12px 8px;text-align:center;box-shadow:0 3px 10px rgba(0,0,0,.05)}.t-stat b{font-size:20px;display:block}
-.t-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:4px 14px 10px 14px}.t-card{background:#fff;border-radius:18px;padding:14px;position:relative;overflow:hidden;box-shadow:0 4px 14px rgba(124,58,237,.1);cursor:pointer;border:1px solid #e2e8f0;transition:transform .2s ease;animation:fadeInSlide .25s ease}
-.t-card:active{transform:scale(.94)}
+.t-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:4px 14px 10px 14px}.t-card{background:#fff;border-radius:18px;padding:14px;position:relative;overflow:hidden;box-shadow:0 4px 14px rgba(124,58,237,.1);cursor:pointer;border:1px solid #e2e8f0}
 .t-blob{position:absolute;top:-16px;right:-16px;width:62px;height:62px;border-radius:50%;opacity:.55}.t-new{position:absolute;top:8px;right:8px;background:#10b981;color:#fff;font-size:9.5px;font-weight:700;padding:2px 7px;border-radius:10px;z-index:2}
 .t-ico{width:42px;height:42px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:21px;margin-bottom:10px}.t-name{font-size:13.5px;font-weight:700;color:#0f172a;margin-bottom:3px}.t-desc{font-size:11px;color:#64748b;line-height:1.35}
 .tool-lbl{display:block;text-align:left;font-size:12px;font-weight:600;color:#475569;margin:6px 0 3px 2px}.tool-res{background:#f1f5f9;border-radius:12px;padding:12px;margin-top:10px;font-size:13.5px;text-align:left;word-break:break-word}
 
 .bottom-nav{position:fixed;bottom:8px;left:6px;right:6px;background:rgba(255,255,255,.97);backdrop-filter:blur(12px);border-radius:24px;display:grid;grid-template-columns:repeat(7,1fr);align-items:center;padding:6px 2px;box-shadow:0 6px 24px rgba(124,58,237,.2);z-index:100;border:1px solid rgba(124,58,237,.22)}
-.nav-i{display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9.5px;color:#64748b;cursor:pointer;font-weight:600;padding:3px 1px;letter-spacing:-0.2px;white-space:nowrap;transition:transform .2s ease,color .2s ease}
-.nav-i.active{color:#d90429;font-weight:700;animation:navPop .35s cubic-bezier(.34,1.56,.64,1)}
-.nav-i.active span{animation:gentleBob 1.8s ease-in-out infinite}
+.nav-i{display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9.5px;color:#64748b;cursor:pointer;font-weight:600;padding:3px 1px;letter-spacing:-0.2px;white-space:nowrap}
+.nav-i.active{color:#d90429;font-weight:700;animation:navPop .3s cubic-bezier(.34,1.56,.64,1)}
 .nav-i span{font-size:17px;margin-bottom:1px;line-height:1.1}
 .av-badge{width:20px;height:20px;border-radius:50%;background:linear-gradient(135deg,#f43f5e,#8b5cf6);color:#fff;font-size:9px;display:flex;align-items:center;justify-content:center;font-weight:700;margin-bottom:2px}
 .modal-ov{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.65);z-index:9999;justify-content:center;align-items:center;backdrop-filter:blur(4px);padding:14px}
-.modal-card{background:#fff;color:#111;border-radius:22px;padding:22px 18px;width:100%;max-width:390px;text-align:center;box-shadow:0 15px 40px rgba(0,0,0,.25);max-height:88vh;overflow-y:auto;position:relative;animation:popIn .26s cubic-bezier(.34,1.56,.64,1)}
-.age-card{background:#1c1d2b;color:#fff;border-radius:22px;padding:24px 20px;width:100%;max-width:370px;text-align:center;border:1px solid rgba(255,255,255,.1);animation:popIn .24s ease}.age-warn{background:rgba(239,68,68,.12);border:1px solid #ef4444;color:#fca5a5;padding:12px;border-radius:12px;font-size:13px;margin:14px 0}
-.wel-logo-ring{width:88px;height:88px;margin:0 auto 12px auto;border-radius:24px;padding:3px;background:linear-gradient(135deg,#ff4d4d,#7c3aed,#06b6d4);box-shadow:0 8px 24px rgba(124,58,237,.35);animation:floatLogo 2.5s ease-in-out infinite}
+.modal-card{background:#fff;color:#111;border-radius:22px;padding:22px 18px;width:100%;max-width:390px;text-align:center;box-shadow:0 15px 40px rgba(0,0,0,.25);max-height:88vh;overflow-y:auto;position:relative;animation:popIn .24s ease}
+.age-card{background:#1c1d2b;color:#fff;border-radius:22px;padding:24px 20px;width:100%;max-width:370px;text-align:center;border:1px solid rgba(255,255,255,.1)}.age-warn{background:rgba(239,68,68,.12);border:1px solid #ef4444;color:#fca5a5;padding:12px;border-radius:12px;font-size:13px;margin:14px 0}
+.wel-logo-ring{width:88px;height:88px;margin:0 auto 12px auto;border-radius:24px;padding:3px;background:linear-gradient(135deg,#ff4d4d,#7c3aed,#06b6d4);box-shadow:0 8px 24px rgba(124,58,237,.35);margin-bottom:12px}
 .wel-logo-ring img{width:100%;height:100%;border-radius:21px;object-fit:cover;display:block;background:#141624}
 .wel-voice-btn{background:#eef2ff;color:#4f46e5;border:1px solid #c7d2fe;border-radius:16px;padding:6px 14px;font-size:12px;font-weight:700;cursor:pointer;margin-bottom:10px;display:inline-flex;align-items:center;gap:5px}
 .wel-item{text-align:left;font-size:13.5px;line-height:1.55;margin-bottom:8px;color:#334155}
@@ -5440,7 +6179,7 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 .clr-hist-btn{background:#fee2e2;color:#dc2626;border:none;padding:5px 12px;border-radius:12px;font-size:11.5px;font-weight:700;cursor:pointer}
 .pkg-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:12px}
 .pkg-tab{border:1px solid #e2e8f0;background:#f8fafc;color:#475569;padding:9px 4px;border-radius:12px;font-size:12px;font-weight:700;cursor:pointer;text-align:center;white-space:nowrap}
-.pkg-tab.active{background:linear-gradient(90deg,#6c5ce7,#4f46e5,#ec4899);background-size:200% 200%;animation:gradFlow 3s ease infinite,neonBtnGlow 3s infinite;color:#fff;border-color:transparent}
+.pkg-tab.active{background:linear-gradient(90deg,#6c5ce7,#4f46e5,#ec4899);color:#fff;border-color:transparent}
 .inapp-ad-ov{display:none;position:fixed;inset:0;z-index:10050;background:#0f172a;flex-direction:column}
 .inapp-ad-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;background:#1e293b;color:#fff;border-bottom:1px solid rgba(255,255,255,.12);flex-shrink:0}
 .inapp-back-btn{background:rgba(255,255,255,.14);color:#fff;border:1px solid rgba(255,255,255,.22);padding:6px 12px;border-radius:10px;font-size:13px;font-weight:700;cursor:pointer}
@@ -5457,43 +6196,59 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
   <div class="spl-ring"><img src="/site_logo?v={{ logo_ver }}" alt="{{ site_name }}" loading="eager" decoding="sync"></div>
   <div class="spl-title">{{ site_name }}</div>
   <div class="spl-bar"><div class="spl-bar-fill"></div></div>
-  <div style="font-size:12px;color:#94a3b8;margin-top:8px;">Loading movies &amp; series...</div>
+  <div id="spl-sub" style="font-size:12px;color:#94a3b8;margin-top:8px;">Loading movies &amp; series...</div>
 </div>
 
 <audio id="welcome-audio" preload="auto" playsinline style="display:none;"></audio>
 
 <div id="main-chrome">
-  <div class="top-header"><div class="brand"><img class="hdr-logo" src="/site_logo?v={{ logo_ver }}" alt="Logo"><span id="brand-title"></span></div><div class="hdr-r"><div class="coin-pill">🪙 <span id="hdr-bal">0</span></div><div class="r-search" onclick="toggleSearch()"><div class="r-search-in">🔍</div></div></div></div>
-  <div class="live-bar"><div class="live-pill"><span class="live-dot"></span> LIVE</div><div class="marquee-wrap"><div class="marquee-txt">{{ marquee_text }}</div></div></div>
-  <div class="search-box-wrap" id="search-drawer"><input type="text" id="search-inp" class="s-input" placeholder="🔍 মুভি বা সিরিজ খুঁজুন..." onkeyup="feedLimit=15;renderFeed()"></div>
+  <div class="top-header">
+    <div class="brand"><img class="hdr-logo" src="/site_logo?v={{ logo_ver }}" alt="Logo"><span id="brand-title"></span></div>
+    <div class="hdr-r">
+      <div class="ui-lang-sw" id="ui-lang-sw">
+        <button class="ui-lang-b" data-uil="en" onclick="setSiteLang('en')">EN</button>
+        <button class="ui-lang-b" data-uil="bn" onclick="setSiteLang('bn')">বাংলা</button>
+        <button class="ui-lang-b" data-uil="hi" onclick="setSiteLang('hi')">हिन्दी</button>
+      </div>
+      <div class="coin-pill">🪙 <span id="hdr-bal">0</span></div>
+      <div class="r-search" onclick="toggleSearch()"><div class="r-search-in">🔍</div></div>
+    </div>
+  </div>
+  <div class="live-bar"><div class="live-pill"><span class="live-dot"></span> LIVE</div><div class="marquee-wrap"><div class="marquee-txt" id="marquee-txt">{{ marquee_text }}</div></div></div>
+  <div class="search-box-wrap" id="search-drawer">
+    <div class="s-inp-row">
+      <input type="text" id="search-inp" class="s-input" placeholder="Search movies / series..." onkeyup="onSearchKeyUp(event)">
+      <button class="btn-p" style="width:auto;padding:10px 14px;flex-shrink:0;" onclick="commitSearchAction()">🔍</button>
+    </div>
+    <div class="sh-wrap" id="sh-wrap">
+      <div class="sh-hdr"><span id="sh-title">🕒 Recent Searches</span><button class="sh-clr" id="sh-clr-btn" onclick="clearSearchHistory()">🗑 Clear</button></div>
+      <div class="sh-chips" id="sh-chips"></div>
+    </div>
+  </div>
 </div>
 
 <div id="welcome-modal" class="modal-ov" onclick="ensureWelcomeVoice()"><div class="modal-card">
   <div class="wel-logo-ring"><img id="wel-logo-img" src="/site_logo?v={{ logo_ver }}" alt="{{ site_name }}"></div>
-  <h2 style="margin:0 0 8px 0;font-size:20px;">👋 Welcome to<br>{{ site_name }} Bot!</h2>
-  <button class="wel-voice-btn" onclick="event.stopPropagation();playWelcomeVoice(true)">🔊 Play Welcome Voice</button>
-  <div class="wel-item">🎬 এখানে আপনি হাজারো Movie, Web Series, Drama ও Anime দেখতে পারবেন।</div>
-  <div class="wel-item">🔍 আপনার পছন্দের Movie খুঁজতে Search ব্যবহার করুন।</div>
-  <div class="wel-item">🎵 ভিডিওতে সাউন্ড সমস্যা হলে VLC Player অথবা MX Player দিয়ে প্লে করুন।</div>
-  <div class="wel-item">📥 কোনো Movie খুঁজে না পেলে <b>Profile</b> ট্যাব থেকে Movie Request পাঠান।</div>
-  <div class="wel-item">🍿 Happy Watching! ❤️</div>
-  <button class="btn-p" style="margin-top:8px;" onclick="event.stopPropagation();closeWelcome()">OK ✅</button>
+  <h2 id="wel-h" style="margin:0 0 8px 0;font-size:20px;">👋 Welcome to<br>{{ site_name }} Bot!</h2>
+  <button id="wel-voice-btn" class="wel-voice-btn" onclick="event.stopPropagation();playWelcomeVoice(true)">🔊 Play Welcome Voice</button>
+  <div id="wel-items"></div>
+  <button id="wel-ok-btn" class="btn-p" style="margin-top:8px;" onclick="event.stopPropagation();closeWelcome()">OK ✅</button>
 </div></div>
 
 <div id="age-modal" class="modal-ov"><div class="age-card">
-  <div style="font-size:52px;margin-bottom:8px;">🔞</div><h2 style="margin:0 0 10px 0;">বয়স নিশ্চিতকরণ</h2>
-  <p style="font-size:13.5px;color:#cbd5e1;margin:0;">এই সেকশনের কনটেন্ট শুধুমাত্র <b style="color:#00d4ff;">১৮ বছর বা তার বেশি বয়সী</b> ব্যবহারকারীদের জন্য প্রযোজ্য।</p>
-  <div class="age-warn">⚠️ আপনার বয়স ১৮+ না হলে এই ক্যাটাগরি ব্যবহার করবেন না।</div>
-  <button class="btn-p" style="background:linear-gradient(90deg,#00e5a3,#00d4ff);color:#000;margin-bottom:10px;" onclick="confirm18()">✅ হ্যাঁ, আমার বয়স ১৮+ বছর</button>
-  <button class="btn-p" style="background:transparent;border:1px solid #475569;color:#94a3b8;" onclick="deny18()">❌ না, বের হয়ে যান</button>
+  <div style="font-size:52px;margin-bottom:8px;">🔞</div><h2 id="age-h" style="margin:0 0 10px 0;">Age Verification</h2>
+  <p id="age-p" style="font-size:13.5px;color:#cbd5e1;margin:0;"></p>
+  <div id="age-w" class="age-warn"></div>
+  <button id="age-yes" class="btn-p" style="background:linear-gradient(90deg,#00e5a3,#00d4ff);color:#000;margin-bottom:10px;" onclick="confirm18()"></button>
+  <button id="age-no" class="btn-p" style="background:transparent;border:1px solid #475569;color:#94a3b8;" onclick="deny18()"></button>
 </div></div>
 
 <div id="unlock-modal" class="modal-ov"><div class="modal-card">
   <button onclick="document.getElementById('unlock-modal').style.display='none'" style="position:absolute;top:12px;right:14px;background:#f1f5f9;border:none;width:30px;height:30px;border-radius:50%;font-size:16px;cursor:pointer;">✕</button>
   <div style="font-size:38px;margin-bottom:4px;">🔓</div>
   <div class="step-badge" id="unlock-step-badge">Step 1 / 1</div>
-  <h3 style="margin:0 0 6px 0;color:#0f172a;">ফাইল আনলক করুন</h3>
-  <p style="font-size:13px;color:#64748b;margin:0 0 14px 0;">অ্যাড শেষ না হওয়া পর্যন্ত ব্যাক করবেন না। সময়ের আগে ফিরলে পুনরায় অ্যাড দেখতে হবে:</p>
+  <h3 id="unlock-h" style="margin:0 0 6px 0;color:#0f172a;">Unlock File</h3>
+  <p id="unlock-p" style="font-size:13px;color:#64748b;margin:0 0 14px 0;"></p>
   <div id="unlock-options-area"></div>
 </div></div>
 
@@ -5501,28 +6256,28 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
   <button onclick="document.getElementById('task-ad-modal').style.display='none'" style="position:absolute;top:12px;right:14px;background:#f1f5f9;border:none;width:30px;height:30px;border-radius:50%;font-size:16px;cursor:pointer;">✕</button>
   <div style="font-size:38px;margin-bottom:4px;">⚡</div>
   <div class="step-badge" id="task-step-badge">Step 1 / 1</div>
-  <h3 id="task-modal-title" style="margin:0 0 6px 0;color:#0f172a;">টাস্ক ভেরিফিকেশন</h3>
-  <p id="task-modal-desc" style="font-size:13px;color:#64748b;margin:0 0 14px 0;">আপনার পছন্দমতো যেকোনো একটি মাধ্যমে ভেরিফাই করুন:</p>
+  <h3 id="task-modal-title" style="margin:0 0 6px 0;color:#0f172a;">Task Verification</h3>
+  <p id="task-modal-desc" style="font-size:13px;color:#64748b;margin:0 0 14px 0;"></p>
   <div id="task-options-area"></div>
 </div></div>
 
 <div id="ad-modal" class="modal-ov"><div class="modal-card">
-  <button onclick="cancelActiveAd('⚠️ অ্যাড বাতিল করা হয়েছে! কিছুই আনলক হয়নি, পুনরায় অ্যাড দেখুন।')" style="position:absolute;top:12px;right:14px;background:#f1f5f9;border:none;width:30px;height:30px;border-radius:50%;font-size:16px;cursor:pointer;">✕</button>
-  <h3 style="margin-top:0;color:#4f46e5;">🚀 Ad Verification</h3>
-  <p id="ad-status-msg" style="font-size:13px;color:#64748b;">সময় শেষ না হওয়া পর্যন্ত ব্যাক করবেন না, নইলে কোনো কয়েন/ভিডিও পাবেন না।</p>
+  <button onclick="cancelActiveAd()" style="position:absolute;top:12px;right:14px;background:#f1f5f9;border:none;width:30px;height:30px;border-radius:50%;font-size:16px;cursor:pointer;">✕</button>
+  <h3 id="ad-m-h" style="margin-top:0;color:#4f46e5;">🚀 Ad Verification</h3>
+  <p id="ad-status-msg" style="font-size:13px;color:#64748b;"></p>
   <h1 id="ad-timer" style="font-size:46px;color:#e11d48;margin:10px 0;">5</h1>
-  <button id="ad-retry-btn" class="btn-p" style="display:none;background:linear-gradient(90deg,#ff512f,#dd2476);margin-bottom:8px;">🔗 পুনরায় অ্যাডে ক্লিক করুন</button>
-  <button id="ad-action-btn" class="btn-p" style="display:none;">✅ Continue</button>
+  <button id="ad-retry-btn" class="btn-p" style="display:none;background:linear-gradient(90deg,#ff512f,#dd2476);margin-bottom:8px;"></button>
+  <button id="ad-action-btn" class="btn-p" style="display:none;"></button>
 </div></div>
 
 <div id="inapp-ad-ov" class="inapp-ad-ov">
   <div class="inapp-ad-hdr">
     <button type="button" id="inapp-ad-back" class="inapp-back-btn">❮ Back</button>
-    <div class="inapp-ad-ttl">🔒 WebApp Ad Browser</div>
+    <div class="inapp-ad-ttl" id="inapp-ad-ttl">🔒 WebApp Ad Browser</div>
     <div id="inapp-ad-badge" class="inapp-ad-badge">⏳ 5s</div>
   </div>
   <div class="inapp-ad-body">
-    <div id="inapp-ad-loader" class="inapp-ad-loader">⏳ অ্যাড লোড হচ্ছে, অনুগ্রহ করে অপেক্ষা করুন...</div>
+    <div id="inapp-ad-loader" class="inapp-ad-loader">⏳ Loading ad...</div>
     <iframe id="inapp-ad-frame" class="inapp-ad-frame" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer"></iframe>
   </div>
 </div>
@@ -5530,77 +6285,92 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 <div id="tool-modal" class="modal-ov"><div class="modal-card"><button onclick="document.getElementById('tool-modal').style.display='none'" style="position:absolute;top:12px;right:14px;background:#f1f5f9;border:none;width:30px;height:30px;border-radius:50%;font-size:16px;cursor:pointer;">✕</button><h3 id="tool-m-title" style="margin:0 0 10px 0;"></h3><div id="tool-m-body"></div></div></div>
 
 <div id="page-home" class="page active">
-  <div class="cat-scroll" id="cat-pills"></div><div class="cat-scroll" id="lang-pills" style="padding-top:2px;"></div>
+  <div class="cat-scroll" id="cat-pills"></div>
+  <div class="cat-scroll" id="lang-pills" style="padding-top:2px;"></div>
+  <div class="catalog-bar">
+    <button class="catalog-open-btn" onclick="openYearCatalog()">
+      <span id="cat-btn-lbl">📋 Uploaded Movies &amp; Series List (Year-wise)</span>
+      <span>➡️</span>
+    </button>
+  </div>
   <div id="pinned-section"><div class="sec-head" id="home-pinned-head">🔥 Top Trending</div><div class="pin-scroll" id="pinned-list"></div></div>
   <div class="feed-wrap" id="feed-list"></div>
 </div>
 
+<div id="page-catalog" class="page">
+  <div class="det-hdr"><button class="back-btn" onclick="closeYearCatalog()">❮</button><b id="cat-pg-hdr" style="font-size:16px;">📋 Year-wise Movie &amp; Series List</b></div>
+  <div style="padding:10px 14px 4px 14px;display:flex;gap:8px;" id="cat-type-row"></div>
+  <div class="cat-scroll" id="cat-year-pills"></div>
+  <div style="padding:2px 14px 4px 14px;font-size:12px;color:#64748b;font-weight:700;" id="cat-count-lbl"></div>
+  <div class="cat-box-list" id="cat-box-list"></div>
+</div>
+
 <div id="page-details" class="page">
-  <div class="det-hdr"><button class="back-btn" onclick="closeDetails()">❮</button><b style="font-size:16px;">✨ Video Details</b></div>
+  <div class="det-hdr"><button class="back-btn" onclick="closeDetails()">❮</button><b id="det-hdr-t" style="font-size:16px;">✨ Video Details</b></div>
   <div class="det-img-w" id="det-poster-wrap" onclick="handleDetPosterTap()">
     <img id="det-poster" src="">
     <div class="hd-b">HD</div>
     <div id="det-brand-slot"></div>
-    <div class="blur-ov" id="det-blur-ov" style="display:none;"><span>🔞 Tap Poster to Reveal</span></div>
+    <div class="blur-ov" id="det-blur-ov" style="display:none;"><span id="det-blur-txt">🔞 Tap Poster to Reveal</span></div>
   </div>
   <div class="det-body">
     <h2 class="det-title" id="det-title"></h2><div class="d-tags" id="det-tags"></div>
-    <div class="stats-r"><div class="stat-i">❤️<b id="det-likes">0</b>Like</div><div class="stat-i">⬇️<b id="det-views">0</b>Download</div><div class="stat-i">💬<b id="det-cmts-cnt">0</b>Comments</div><button class="shr-c" onclick="shareCurrent()">🔗</button></div>
-    <div class="tip-ban">💡 Tap the button below to download easily</div>
+    <div class="stats-r"><div class="stat-i">❤️<b id="det-likes">0</b><span id="lbl-like-s">Like</span></div><div class="stat-i">⬇️<b id="det-views">0</b><span id="lbl-dl-s">Download</span></div><div class="stat-i">💬<b id="det-cmts-cnt">0</b><span id="lbl-cmt-s">Comments</span></div><button class="shr-c" onclick="shareCurrent()">🔗</button></div>
+    <div class="tip-ban" id="det-tip-ban">💡 Tap the button below to download easily</div>
     <button class="tut-btn" id="tut-toggle-btn" onclick="toggleInlineTutorial()">❓ Need help? Watch the tutorial</button>
     <div class="tut-box" id="inline-tut-box">
       <div class="tut-lang-row" id="tut-lang-row" style="display:none;"></div>
-      <div class="tut-status" id="tut-status">⏳ টিউটোরিয়াল ভিডিও লোড হচ্ছে...</div>
+      <div class="tut-status" id="tut-status">⏳ Loading tutorial video...</div>
       <video id="det-tut-vid" controls playsinline webkit-playsinline preload="auto"><source id="det-tut-src" type="video/mp4"></video>
-      <button class="tut-tg-btn" onclick="sendTutorialToTelegram()">📲 টেলিগ্রামে টিউটোরিয়াল ভিডিও নিন</button>
+      <button class="tut-tg-btn" id="tut-tg-btn" onclick="sendTutorialToTelegram()">📲 Get Tutorial Video in Telegram</button>
     </div>
-    <div class="act-r"><button class="p-like" id="btn-like" onclick="likeCurrent()">🤍 Like</button><button class="p-dl" onclick="scrollToDownload()">⬇️ Download</button><button class="p-save" id="btn-save" onclick="saveCurrent()">🔖 Save</button></div>
+    <div class="act-r"><button class="p-like" id="btn-like" onclick="likeCurrent()">🤍 Like</button><button class="p-dl" id="btn-dl-main" onclick="scrollToDownload()">⬇️ Download</button><button class="p-save" id="btn-save" onclick="saveCurrent()">🔖 Save</button></div>
     <div id="det-selector-area"></div>
-    <div class="rate-c"><span>Rate it: <span id="star-row"></span></span><span id="rate-avg">⭐ 0.0 (0)</span></div>
+    <div class="rate-c"><span><span id="lbl-rate-it">Rate it:</span> <span id="star-row"></span></span><span id="rate-avg">⭐ 0.0 (0)</span></div>
   </div>
-  <div class="cmt-sec"><h4 style="margin:0 0 10px 0;">Comments (<span id="cmt-cnt-h">0</span>)</h4><div id="det-cmt-list"></div></div>
+  <div class="cmt-sec"><h4 style="margin:0 0 10px 0;"><span id="lbl-cmts-h">Comments</span> (<span id="cmt-cnt-h">0</span>)</h4><div id="det-cmt-list"></div></div>
 </div>
 <div class="cmt-bar" id="cmt-bar"><input type="text" id="cmt-inp" placeholder="Add a public comment..."><button onclick="sendComment()">➤</button></div>
 
 <div id="page-favorite" class="page">
-  <div class="sec-head">🔖 Saved Favorites</div>
+  <div class="sec-head" id="fav-sec-h">🔖 Saved Favorites</div>
   <div class="feed-wrap" id="fav-list"></div>
-  <div class="sec-head"><span>🕒 Watch History</span><button class="clr-hist-btn" onclick="clearHistory()">🗑 Clear</button></div>
+  <div class="sec-head"><span id="hist-sec-h">🕒 Watch History</span><button class="clr-hist-btn" id="hist-clr-btn" onclick="clearHistory()">🗑 Clear</button></div>
   <div class="feed-wrap" id="hist-list"></div>
 </div>
 
 <div id="page-tools" class="page">
-  <div class="tools-hero"><div style="font-size:20px;font-weight:700;color:#6366f1;">🛠️ Smart Tools</div><div style="font-size:12px;color:#64748b;margin-bottom:10px;">All the essential tools in one place ✨</div><input type="text" id="tool-search" class="s-input" placeholder="🔍 Search tools (যেমন: Age, BMI, QR)..." onkeyup="renderTools()"></div>
-  <div class="tools-stats"><div class="t-stat"><b style="color:#8b5cf6;">20</b><small>Total Tools</small></div><div class="t-stat"><b style="color:#0ea5e9;">7</b><small>Newly added</small></div><div class="t-stat"><b style="color:#10b981;">100%</b><small>Free to use</small></div></div>
+  <div class="tools-hero"><div id="tools-h" style="font-size:20px;font-weight:700;color:#6366f1;">🛠️ Smart Tools</div><div id="tools-sub" style="font-size:12px;color:#64748b;margin-bottom:10px;">All the essential tools in one place ✨</div><input type="text" id="tool-search" class="s-input" placeholder="🔍 Search tools..." onkeyup="renderTools()"></div>
+  <div class="tools-stats"><div class="t-stat"><b style="color:#8b5cf6;">20</b><small id="ts-1">Total Tools</small></div><div class="t-stat"><b style="color:#0ea5e9;">7</b><small id="ts-2">Newly added</small></div><div class="t-stat"><b style="color:#10b981;">100%</b><small id="ts-3">Free to use</small></div></div>
   <div id="tools-container"></div>
 </div>
 
-<div id="page-upcoming" class="page"><div class="sec-head">📅 Upcoming Upload Schedule</div><div class="feed-wrap" id="upcoming-list"></div><div class="sec-head">⭐ Featured Promotions</div><div class="feed-wrap" id="promo-full-list"></div></div>
+<div id="page-upcoming" class="page"><div class="sec-head" id="upc-sec-h">📅 Upcoming Upload Schedule</div><div class="feed-wrap" id="upcoming-list"></div><div class="sec-head" id="promo-sec-h">⭐ Featured Promotions</div><div class="feed-wrap" id="promo-full-list"></div></div>
 
 <div id="page-profile" class="page">
   <div class="card-box" style="text-align:center;">
     <img id="u-pic" src="/poster/default" style="width:76px;height:76px;border-radius:50%;object-fit:cover;border:3px solid #6c5ce7;">
     <h3 id="u-name" style="margin:8px 0 2px 0;">User</h3><div style="font-size:12px;color:#64748b;">ID: <span id="u-id"></span></div>
     <div id="u-prem-status" style="display:inline-block;margin-top:8px;padding:4px 12px;border-radius:14px;font-size:12px;font-weight:700;background:#f1f5f9;">👤 Regular Member</div>
-    <div id="u-prem-exp" style="font-size:11.5px;color:#d97706;margin-top:4px;"></div><h2 style="margin:12px 0 0 0;color:#4f46e5;">🪙 <span id="u-bal">0</span> Coins</h2>
+    <div id="u-prem-exp" style="font-size:11.5px;color:#d97706;margin-top:4px;"></div><h2 style="margin:12px 0 0 0;color:#4f46e5;">🪙 <span id="u-bal">0</span> <span id="lbl-coins-u">Coins</span></h2>
   </div>
-  <div class="card-box"><h4 style="margin:0 0 8px 0;">🎁 Refer & Earn ({{ ref_coin }} Coins)</h4><div style="display:flex;gap:8px;"><input type="text" id="ref-inp" class="s-input" readonly><button class="btn-p" style="width:auto;padding:0 16px;" onclick="copyRef()">Copy</button></div></div>
-  <div class="card-box"><h3 style="margin:0 0 8px 0;">📥 Movie / Series Request</h3><div style="display:flex;gap:8px;"><input type="text" id="req-inp" class="s-input" placeholder="যেমন: Pushpa 2 (2024)"><button class="btn-p" style="width:auto;padding:0 16px;" onclick="sendMovieRequest()">Send</button></div></div>
-  <div class="card-box"><h3 style="margin:0 0 8px 0;">🎟 Redeem Code</h3><div style="display:flex;gap:8px;"><input type="text" id="coupon-inp" class="s-input" placeholder="যেমন: VIP10 বা RND123"><button class="btn-p" style="width:auto;padding:0 16px;" onclick="redeemCoupon()">Redeem</button></div></div>
+  <div class="card-box"><h4 id="ref-h" style="margin:0 0 8px 0;">🎁 Refer &amp; Earn ({{ ref_coin }} Coins)</h4><div style="display:flex;gap:8px;"><input type="text" id="ref-inp" class="s-input" readonly><button id="ref-copy-btn" class="btn-p" style="width:auto;padding:0 16px;" onclick="copyRef()">Copy</button></div></div>
+  <div class="card-box"><h3 id="req-h" style="margin:0 0 8px 0;">📥 Movie / Series Request</h3><div style="display:flex;gap:8px;"><input type="text" id="req-inp" class="s-input" placeholder="Pushpa 2 (2024)"><button id="req-send-btn" class="btn-p" style="width:auto;padding:0 16px;" onclick="sendMovieRequest()">Send</button></div></div>
+  <div class="card-box"><h3 id="red-h" style="margin:0 0 8px 0;">🎟 Redeem Code</h3><div style="display:flex;gap:8px;"><input type="text" id="coupon-inp" class="s-input" placeholder="VIP10 / RND123"><button id="red-btn" class="btn-p" style="width:auto;padding:0 16px;" onclick="redeemCoupon()">Redeem</button></div></div>
   <div id="earn-area"></div>
   <div class="card-box">
-    <h3 style="margin-top:0;margin-bottom:12px;">👑 Buy VIP / Coins</h3>
+    <h3 id="vip-h" style="margin-top:0;margin-bottom:12px;">👑 Buy VIP / Coins</h3>
     <div class="pkg-tabs">
-      <button type="button" class="pkg-tab active" onclick="switchPkgTab('coin', this)">Redeem Coin</button>
-      <button type="button" class="pkg-tab" onclick="switchPkgTab('bkash', this)">Bkash Coin</button>
-      <button type="button" class="pkg-tab" onclick="switchPkgTab('usd', this)">USD Coin</button>
+      <button type="button" id="ptab-coin" class="pkg-tab active" onclick="switchPkgTab('coin', this)">Redeem Coin</button>
+      <button type="button" id="ptab-bkash" class="pkg-tab" onclick="switchPkgTab('bkash', this)">Bkash Coin</button>
+      <button type="button" id="ptab-usd" class="pkg-tab" onclick="switchPkgTab('usd', this)">USD Coin</button>
     </div>
     <div id="pkg-list-wrap">
       {% for pkg in pkgs %}
       <div class="pkg-item" data-pkg-type="{{ pkg.type|lower }}" style="padding:10px;border:1px solid #eee;border-radius:12px;margin-bottom:8px;display:{{ 'flex' if pkg.type|lower == 'coin' else 'none' }};justify-content:space-between;align-items:center;">
         <div><b>{{ pkg.details }}</b><br><small style="color:#64748b;">{{ pkg.type|upper }}</small></div>
-        {% if pkg.type|lower == 'coin' %}<button class="watch-pill" style="background:#6c5ce7;" onclick="buyWithCoin('{{ pkg._id }}', {{ pkg.coins }})">Exchange</button>
-        {% else %}<button class="watch-pill" onclick="openTgLink('https://t.me/{{ admin_username }}')">Buy Now</button>{% endif %}
+        {% if pkg.type|lower == 'coin' %}<button class="watch-pill pkg-ex-btn" style="background:#6c5ce7;" onclick="buyWithCoin('{{ pkg._id }}', {{ pkg.coins }})">Exchange</button>
+        {% else %}<button class="watch-pill pkg-buy-btn" onclick="openTgLink('https://t.me/{{ admin_username }}')">Buy Now</button>{% endif %}
       </div>
       {% endfor %}
       <div id="pkg-empty-msg" style="display:none;text-align:center;color:#64748b;padding:14px 8px;font-size:13px;">No packages available in this category.</div>
@@ -5611,13 +6381,13 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 <div class="float-search" id="float-search-btn" onclick="toggleSearch()"><div class="r-search-in">🔍</div></div>
 
 <div class="bottom-nav" id="bottom-nav">
-  <div class="nav-i active" data-tab="home" onclick="switchTab('home', this, 'all')"><span>🏠</span>Home</div>
-  <div class="nav-i" data-tab="movie" onclick="switchTab('home', this, 'movie')"><span>🎬</span>Movie</div>
-  <div class="nav-i" data-tab="series" onclick="switchTab('home', this, 'series')"><span>📺</span>Series</div>
-  <div class="nav-i" data-tab="favorite" onclick="switchTab('favorite', this)"><span>🔖</span>Fav</div>
-  <div class="nav-i" data-tab="tools" onclick="switchTab('tools', this)"><span>🛠️</span>Tools</div>
-  <div class="nav-i" data-tab="upcoming" onclick="switchTab('upcoming', this)"><span>📅</span>Upcoming</div>
-  <div class="nav-i" data-tab="profile" onclick="switchTab('profile', this)"><div class="av-badge" id="nav-av">U</div>Profile</div>
+  <div class="nav-i active" data-tab="home" onclick="switchTab('home', this, 'all')"><span>🏠</span><small id="nav-t-home">Home</small></div>
+  <div class="nav-i" data-tab="movie" onclick="switchTab('home', this, 'movie')"><span>🎬</span><small id="nav-t-movie">Movie</small></div>
+  <div class="nav-i" data-tab="series" onclick="switchTab('home', this, 'series')"><span>📺</span><small id="nav-t-series">Series</small></div>
+  <div class="nav-i" data-tab="favorite" onclick="switchTab('favorite', this)"><span>🔖</span><small id="nav-t-fav">Fav</small></div>
+  <div class="nav-i" data-tab="tools" onclick="switchTab('tools', this)"><span>🛠️</span><small id="nav-t-tools">Tools</small></div>
+  <div class="nav-i" data-tab="upcoming" onclick="switchTab('upcoming', this)"><span>📅</span><small id="nav-t-upc">Upcoming</small></div>
+  <div class="nav-i" data-tab="profile" onclick="switchTab('profile', this)"><div class="av-badge" id="nav-av">U</div><small id="nav-t-prof">Profile</small></div>
 </div>
 <script>
 const tg=window.Telegram?.WebApp;
@@ -5630,12 +6400,341 @@ const categories={{ categories_json | safe }}, dbLanguages={{ languages_json | s
 const promotions={{ promotions_json | safe }}, upcomingList={{ upcoming_json | safe }}, zoneIds={{ zone_ids_json | safe }};
 const adConfig={{ ad_config_json | safe }};
 const initialUserState={{ initial_user_json | safe }};
+const defaultMarquee={{ marquee_text_json | safe }};
+const refCoinVal={{ ref_coin }};
 
 (function(){const p=siteName.trim().split(/\s+/),e=document.getElementById('brand-title');e.innerHTML=p.length>1?`${p[0]} <span class="brand-badge">${p.slice(1).join(' ')}</span>`:`${siteName} <span class="brand-badge">Bot</span>`;})();
 
-function brandBadgeHtml(){
-  return brandName?`<div class="brand-mark">${brandName}</div>`:'';
+/* === 3-LANGUAGE OFFLINE DICTIONARY & TRANSLITERATION (EN / BN / HI — ZERO API) === */
+let siteLang=localStorage.getItem('site_ui_lang')||'en';
+const I18N={
+  en:{
+    loading:'Loading movies & series...',
+    searchPh:'🔍 Search movies or series (English / বাংলা)...',
+    recentSearch:'🕒 Recent Searches', clear:'🗑 Clear',
+    all:'All', allLangs:'All Languages',
+    catalogBtn:'📋 Uploaded Movies & Series List (Year-wise)',
+    catalogHdr:'📋 Year-wise Movie & Series List',
+    allYears:'All Years', other:'Other',
+    topAll:'🔥 Top Movies & Series', topMov:'🔥 Top Movies', topSer:'🔥 Top Series',
+    badgeNew:'🆕 New', badgeMov:'🎬 Movie', badgeSer:'📺 Series', badgeVip:'💎 VIP',
+    badgeSaved:'🔖 Saved', badgeWatched:'🕒 Watched', badgeUpc:'📅 UPCOMING', badgePromo:'⭐ PROMO',
+    watchNow:'Watch Now', loadMore:'⬇️ Load More (+10)', remaining:'more',
+    recent:'Recently', minAgo:'min ago', hrAgo:'hr ago',
+    tapView:'🔞 Tap Poster to View', tapReveal:'🔞 Tap Poster to Reveal',
+    notFoundT:'😕 No movie or series found!',
+    notFoundSub:'Not uploaded yet or wrong spelling? Request Admin directly below:',
+    reqBtn:'📥 Request to Admin', reqPh:'Movie / Series name...',
+    detHdr:'✨ Video Details', like:'Like', liked:'Liked', dl:'Download', save:'Save', saved:'Saved', cmts:'Comments',
+    tipBan:'💡 Tap the button below to download easily',
+    tutShow:'❓ Need help? Watch the tutorial', tutHide:'🔼 Hide tutorial video',
+    tutLoad:'⏳ Loading tutorial video...', tutErr:'⚠️ Video taking time to load, or get it in Telegram below.',
+    tutTg:'📲 Get Tutorial Video in Telegram',
+    selLang:'🌐 Select Language', selLangHint:'👆 Tap a language above to see download links.',
+    selSsn:'📺 Select Season & Episode', selQual:'🎞 Select Quality', dlMov:'⬇️ Download Movie',
+    noEpLang:'No episodes added in this language yet.', noQLang:'No qualities added in this language yet.',
+    rateIt:'Rate it:', cmtPh:'Add a public comment...', noCmts:'No comments yet.',
+    favH:'🔖 Saved Favorites', histH:'🕒 Watch History', noFav:'No saved favorites yet!', noHist:'No watch history yet!',
+    toolsH:'🛠️ Smart Tools', toolsSub:'All the essential tools in one place ✨', toolsPh:'🔍 Search tools (e.g. Age, BMI, QR)...',
+    ts1:'Total Tools', ts2:'Newly added', ts3:'Free to use',
+    upcH:'📅 Upcoming Upload Schedule', promoH:'⭐ Featured Promotions', noUpc:'No upcoming schedule yet!', release:'Release',
+    regMem:'👤 Regular Member', premMem:'💎 Premium Member', expiry:'Expiry', coins:'Coins',
+    refH:`🎁 Refer & Earn (${refCoinVal} Coins)`, copy:'Copy', reqH:'📥 Movie / Series Request', send:'Send',
+    redH:'🎟 Redeem Code', redeem:'Redeem', vipH:'👑 Buy VIP / Coins',
+    ptabCoin:'Redeem Coin', ptabBkash:'Bkash Coin', ptabUsd:'USD Coin', exchange:'Exchange', buyNow:'Buy Now',
+    noPkg:'No packages available in this category.',
+    spinTitle:'🎡 Daily Spin', taskTitle:'📱 Daily Task', spinBtn:'Spin & Earn', taskBtn:'Complete Task',
+    compBtn:'Complete', doneBtn:'Completed', joinBtn:'📢 Join', verBtn:'✅ Verify', verDone:'Verified ✅',
+    tgHint:'Telegram Join Task • Join before verifying', step:'Step',
+    navHome:'Home', navMovie:'Movie', navSeries:'Series', navFav:'Fav', navTools:'Tools', navUpc:'Upcoming', navProf:'Profile',
+    welTitle:`👋 Welcome to<br>${siteName} Bot!`, welVoice:'🔊 Play Welcome Voice',
+    wel1:'🎬 Watch thousands of Movies, Web Series, Drama & Anime here.',
+    wel2:'🔍 Use Search (in English or Bangla) to find your favorite Movie.',
+    wel3:'🎵 If you face audio issues, play using VLC Player or MX Player.',
+    wel4:'📥 Cannot find a Movie? Send a Movie Request from Search or Profile.',
+    wel5:'🍿 Happy Watching! ❤️',
+    ageH:'Age Verification', ageP:'Content in this section is strictly for users aged <b style="color:#00d4ff;">18+ years</b>.',
+    ageW:'⚠️ Do not enter this category if you are under 18.',
+    ageY:'✅ Yes, I am 18+ years old', ageN:'❌ No, Go Back',
+    unlockH:'Unlock File', unlockP:'Do not go back before the ad finishes, or you must watch it again:',
+    adH:'🚀 Ad Verification', adMsg:'Do not go back before timer finishes, otherwise no coin/video will be rewarded.',
+    adCancel:'⚠️ Ad cancelled! Nothing unlocked, please watch again.', adContinue:'✅ Continue', adRetry:'🔗 Click Ad Again',
+    adBrowser:'🔒 WebApp Ad Browser', adLoading:'⏳ Loading ad, please wait...',
+    autoPub:'Auto-Upload Scheduled'
+  },
+  bn:{
+    loading:'মুভি ও সিরিজ লোড হচ্ছে...',
+    searchPh:'🔍 মুভি বা সিরিজ খুঁজুন (বাংলা / English)...',
+    recentSearch:'🕒 সাম্প্রতিক সার্চ হিস্টোরি', clear:'🗑 সব মুছুন',
+    all:'সব', allLangs:'সব ভাষা',
+    catalogBtn:'📋 আপলোডকৃত মুভি ও সিরিজ লিস্ট (সাল অনুযায়ী)',
+    catalogHdr:'📋 সাল-ভিত্তিক মুভি ও সিরিজ লিস্ট',
+    allYears:'সব সাল', other:'অন্যান্য',
+    topAll:'🔥 সেরা মুভি ও সিরিজ', topMov:'🔥 সেরা মুভি', topSer:'🔥 সেরা সিরিজ',
+    badgeNew:'🆕 নতুন', badgeMov:'🎬 মুভি', badgeSer:'📺 সিরিজ', badgeVip:'💎 ভিআইপি',
+    badgeSaved:'🔖 সেভড', badgeWatched:'🕒 দেখা হয়েছে', badgeUpc:'📅 আপকামিং', badgePromo:'⭐ প্রোমো',
+    watchNow:'এখনই দেখুন', loadMore:'⬇️ আরও ১০টি লোড করুন (+10)', remaining:'টি বাকি',
+    recent:'এইমাত্র', minAgo:'মি. আগে', hrAgo:'ঘণ্টা আগে',
+    tapView:'🔞 দেখতে পোস্টারে ট্যাপ করুন', tapReveal:'🔞 আনব্লার করতে ট্যাপ করুন',
+    notFoundT:'😕 এই নামে কোনো মুভি বা সিরিজ পাওয়া যায়নি!',
+    notFoundSub:'নাম ভুল লিখেছেন অথবা এখনো আপলোড হয়নি? নিচ থেকে অ্যাডমিনকে রিকোয়েস্ট পাঠান:',
+    reqBtn:'📥 অ্যাডমিনকে রিকোয়েস্ট পাঠান', reqPh:'মুভি বা সিরিজের নাম...',
+    detHdr:'✨ ভিডিও ডিটেইলস', like:'লাইক', liked:'লাইকড', dl:'ডাউনলোড', save:'সেভ', saved:'সেভড', cmts:'কমেন্ট',
+    tipBan:'💡 সহজে ডাউনলোড করতে নিচের বাটনে ট্যাপ করুন',
+    tutShow:'❓ সাহায্য লাগবে? টিউটোরিয়াল দেখুন', tutHide:'🔼 টিউটোরিয়াল লুকান',
+    tutLoad:'⏳ টিউটোরিয়াল ভিডিও লোড হচ্ছে...', tutErr:'⚠️ ভিডিও লোড হতে সময় নিচ্ছে, অথবা নিচের বাটন থেকে টেলিগ্রামে দেখুন।',
+    tutTg:'📲 টেলিগ্রামে টিউটোরিয়াল ভিডিও নিন',
+    selLang:'🌐 ভাষা সিলেক্ট করুন', selLangHint:'👆 ডাউনলোড লিংক দেখতে উপরের ভাষায় ক্লিক করুন।',
+    selSsn:'📺 সিজন ও এপিসোড সিলেক্ট করুন', selQual:'🎞 কোয়ালিটি সিলেক্ট করুন', dlMov:'⬇️ মুভি ডাউনলোড করুন',
+    noEpLang:'এই ভাষায় এখনো কোনো এপিসোড অ্যাড করা হয়নি।', noQLang:'এই ভাষায় এখনো কোনো কোয়ালিটি অ্যাড করা হয়নি।',
+    rateIt:'রেটিং দিন:', cmtPh:'একটি কমেন্ট লিখুন...', noCmts:'এখনো কোনো কমেন্ট নেই।',
+    favH:'🔖 সেভ করা ফেভারিট', histH:'🕒 ওয়াচ হিস্টোরি', noFav:'কোনো ফেভারিট ভিডিও সেভ করা নেই!', noHist:'কোনো ওয়াচ হিস্টোরি নেই!',
+    toolsH:'🛠️ স্মার্ট টুলস', toolsSub:'প্রয়োজনীয় সব টুলস এক জায়গায় ✨', toolsPh:'🔍 টুলস খুঁজুন (যেমন: Age, BMI, QR)...',
+    ts1:'মোট টুলস', ts2:'নতুন যোগ', ts3:'ফ্রি ব্যবহার',
+    upcH:'📅 আপকামিং আপলোড শিডিউল', promoH:'⭐ ফিচার্ড প্রোমোশন', noUpc:'কোনো আপকামিং শিডিউল নেই!', release:'রিলিজ',
+    regMem:'👤 রেগুলার মেম্বার', premMem:'💎 প্রিমিয়াম মেম্বার', expiry:'মেয়াদ', coins:'কয়েন',
+    refH:`🎁 রেফার করে আয় (${refCoinVal} কয়েন)`, copy:'কপি', reqH:'📥 মুভি / সিরিজ রিকোয়েস্ট', send:'পাঠান',
+    redH:'🎟 রিডিম কোড', redeem:'রিডিম', vipH:'👑 ভিআইপি / কয়েন কিনুন',
+    ptabCoin:'কয়েন দিয়ে', ptabBkash:'বিকাশ কয়েন', ptabUsd:'ডলার কয়েন', exchange:'বদলান', buyNow:'কিনুন',
+    noPkg:'এই ক্যাটাগরিতে কোনো প্যাকেজ নেই।',
+    spinTitle:'🎡 ডেইলি স্পিন', taskTitle:'📱 ডেইলি টাস্ক', spinBtn:'স্পিন ও আয়', taskBtn:'টাস্ক সম্পন্ন করুন',
+    compBtn:'সম্পন্ন করুন', doneBtn:'সম্পন্ন ✅', joinBtn:'📢 জয়েন', verBtn:'✅ ভেরিফাই', verDone:'ভেরিফাইড ✅',
+    tgHint:'টেলিগ্রাম জয়েন টাস্ক • আগে জয়েন হয়ে তারপর ভেরিফাই করুন', step:'ধাপ',
+    navHome:'হোম', navMovie:'মুভি', navSeries:'সিরিজ', navFav:'সেভ', navTools:'টুলস', navUpc:'আপকামিং', navProf:'প্রোফাইল',
+    welTitle:`👋 স্বাগতম<br>${siteName} বটে!`, welVoice:'🔊 স্বাগতম ভয়েস শুনুন',
+    wel1:'🎬 এখানে পাবেন হাজারো মুভি, ওয়েব সিরিজ, নাটক ও অ্যানিমে।',
+    wel2:'🔍 পছন্দের মুভি খুঁজতে ইংরেজি বা বাংলায় সার্চ করুন।',
+    wel3:'🎵 সাউন্ড সমস্যা হলে VLC Player বা MX Player দিয়ে প্লে করুন।',
+    wel4:'📥 কোনো মুভি না পেলে সার্চ বা প্রোফাইল থেকে রিকোয়েস্ট পাঠান।',
+    wel5:'🍿 শুভ দর্শন! ❤️',
+    ageH:'বয়স নিশ্চিতকরণ', ageP:'এই সেকশনের কনটেন্ট শুধুমাত্র <b style="color:#00d4ff;">১৮ বছর বা তার বেশি বয়সীদের</b> জন্য।',
+    ageW:'⚠️ আপনার বয়স ১৮+ না হলে এই ক্যাটাগরিতে প্রবেশ করবেন না।',
+    ageY:'✅ হ্যাঁ, আমার বয়স ১৮+ বছর', ageN:'❌ না, ফিরে যান',
+    unlockH:'ফাইল আনলক করুন', unlockP:'অ্যাড শেষ না হওয়া পর্যন্ত ব্যাক করবেন না, নইলে পুনরায় অ্যাড দেখতে হবে:',
+    adH:'🚀 অ্যাড ভেরিফিকেশন', adMsg:'সময় শেষ না হওয়া পর্যন্ত ব্যাক করবেন না, নইলে কোনো কয়েন/ভিডিও পাবেন না।',
+    adCancel:'⚠️ অ্যাড বাতিল করা হয়েছে! কিছুই আনলক হয়নি, আবার দেখুন।', adContinue:'✅ এগিয়ে যান', adRetry:'🔗 পুনরায় অ্যাডে ক্লিক করুন',
+    adBrowser:'🔒 ওয়েবঅ্যাপ অ্যাড ব্রাউজার', adLoading:'⏳ অ্যাড লোড হচ্ছে, অপেক্ষা করুন...',
+    autoPub:'অটো আপলোড নির্ধারিত'
+  },
+  hi:{
+    loading:'मूवी और सीरीज़ लोड हो रही हैं...',
+    searchPh:'🔍 मूवी या सीरीज़ खोजें (English / বাংলা / हिन्दी)...',
+    recentSearch:'🕒 हाल की खोज', clear:'🗑 साफ़ करें',
+    all:'सभी', allLangs:'सभी भाषाएँ',
+    catalogBtn:'📋 अपलोड की गई मूवी और सीरीज़ लिस्ट (साल के अनुसार)',
+    catalogHdr:'📋 साल के अनुसार मूवी और सीरीज़ लिस्ट',
+    allYears:'सभी साल', other:'अन्य',
+    topAll:'🔥 टॉप मूवी और सीरीज़', topMov:'🔥 टॉप मूवी', topSer:'🔥 टॉप सीरीज़',
+    badgeNew:'🆕 नया', badgeMov:'🎬 मूवी', badgeSer:'📺 सीरीज़', badgeVip:'💎 वीआईपी',
+    badgeSaved:'🔖 सेव्ड', badgeWatched:'🕒 देखा गया', badgeUpc:'📅 आने वाली', badgePromo:'⭐ प्रोमो',
+    watchNow:'अभी देखें', loadMore:'⬇️ और 10 लोड करें (+10)', remaining:'बाकी',
+    recent:'अभी', minAgo:'मिनट पहले', hrAgo:'घंटे पहले',
+    tapView:'🔞 देखने के लिए पोस्टर पर टैप करें', tapReveal:'🔞 देखने के लिए टैप करें',
+    notFoundT:'😕 इस नाम से कोई मूवी या सीरीज़ नहीं मिली!',
+    notFoundSub:'गलत नाम लिखा है या अभी अपलोड नहीं हुई? नीचे से एडमिन को रिक्वेस्ट भेजें:',
+    reqBtn:'📥 एडमिन को रिक्वेस्ट भेजें', reqPh:'मूवी / सीरीज़ का नाम...',
+    detHdr:'✨ वीडियो विवरण', like:'लाइक', liked:'लाइक्ड', dl:'डाउनलोड', save:'सेव', saved:'सेव्ड', cmts:'कमेंट्स',
+    tipBan:'💡 आसानी से डाउनलोड करने के लिए नीचे बटन दबाएं',
+    tutShow:'❓ मदद चाहिए? ट्यूटोरियल देखें', tutHide:'🔼 ट्यूटोरियल छुपाएं',
+    tutLoad:'⏳ ट्यूटोरियल वीडियो लोड हो रहा है...', tutErr:'⚠️ लोड होने में समय लग रहा है, या नीचे टेलीग्राम में पाएं।',
+    tutTg:'📲 टेलीग्राम में ट्यूटोरियल वीडियो पाएं',
+    selLang:'🌐 भाषा चुनें', selLangHint:'👆 डाउनलोड लिंक देखने के लिए ऊपर भाषा चुनें।',
+    selSsn:'📺 सीज़न और एपिसोड चुनें', selQual:'🎞 क्वालिटी चुनें', dlMov:'⬇️ मूवी डाउनलोड करें',
+    noEpLang:'इस भाषा में अभी कोई एपिसोड नहीं है।', noQLang:'इस भाषा में अभी कोई क्वालिटी नहीं है।',
+    rateIt:'रेटिंग दें:', cmtPh:'कमेंट लिखें...', noCmts:'अभी कोई कमेंट नहीं है।',
+    favH:'🔖 सेव्ड पसंदीदा', histH:'🕒 देखने का इतिहास', noFav:'कोई पसंदीदा वीडियो सेव नहीं है!', noHist:'कोई देखने का इतिहास नहीं है!',
+    toolsH:'🛠️ स्मार्ट टूल्स', toolsSub:'सभी ज़रूरी टूल्स एक जगह ✨', toolsPh:'🔍 टूल खोजें (जैसे: Age, BMI, QR)...',
+    ts1:'कुल टूल्स', ts2:'नए जोड़े गए', ts3:'मुफ़्त उपयोग',
+    upcH:'📅 आने वाले अपलोड शेड्यूल', promoH:'⭐ विशेष प्रमोशन', noUpc:'कोई आने वाला शेड्यूल नहीं है!', release:'रिलीज़',
+    regMem:'👤 रेगुलर मेंबर', premMem:'💎 प्रीमियम मेंबर', expiry:'समाप्ति', coins:'कॉइन',
+    refH:`🎁 रेफर करें और कमाएं (${refCoinVal} कॉइन)`, copy:'कॉपी', reqH:'📥 मूवी / सीरीज़ रिक्वेस्ट', send:'भेजें',
+    redH:'🎟 रिडीम कोड', redeem:'रिडीम', vipH:'👑 वीआईपी / कॉइन खरीदें',
+    ptabCoin:'कॉइन से', ptabBkash:'बिकाश कॉइन', ptabUsd:'यूएसडी कॉइन', exchange:'बदलें', buyNow:'खरीदें',
+    noPkg:'इस श्रेणी में कोई पैकेज उपलब्ध नहीं है।',
+    spinTitle:'🎡 डेली स्पिन', taskTitle:'📱 डेली टास्क', spinBtn:'स्पिन और कमाएं', taskBtn:'टास्क पूरा करें',
+    compBtn:'पूरा करें', doneBtn:'पूर्ण ✅', joinBtn:'📢 जॉइन', verBtn:'✅ वेरिफाई', verDone:'वेरिफाइड ✅',
+    tgHint:'टेलीग्राम जॉइन टास्क • वेरिफाई से पहले जॉइन करें', step:'चरण',
+    navHome:'होम', navMovie:'मूवी', navSeries:'सीरीज़', navFav:'पसंद', navTools:'टूल्स', navUpc:'आने वाली', navProf:'प्रोफ़ाइल',
+    welTitle:`👋 स्वागत है<br>${siteName} बॉट में!`, welVoice:'🔊 स्वागत आवाज़ सुनें',
+    wel1:'🎬 यहाँ हज़ारों मूवी, वेब सीरीज़, ड्रामा और एनीमे देखें।',
+    wel2:'🔍 पसंदीदा मूवी खोजने के लिए सर्च का उपयोग करें।',
+    wel3:'🎵 आवाज़ की समस्या हो तो VLC या MX Player में चलाएं।',
+    wel4:'📥 कोई मूवी न मिले तो सर्च या प्रोफ़ाइल से रिक्वेस्ट भेजें।',
+    wel5:'🍿 देखने का आनंद लें! ❤️',
+    ageH:'आयु सत्यापन', ageP:'इस सेक्शन की सामग्री केवल <b style="color:#00d4ff;">18+ वर्ष</b> के उपयोगकर्ताओं के लिए है।',
+    ageW:'⚠️ यदि आपकी उम्र 18 से कम है तो प्रवेश न करें।',
+    ageY:'✅ हाँ, मेरी उम्र 18+ वर्ष है', ageN:'❌ नहीं, वापस जाएं',
+    unlockH:'फ़ाइल अनलॉक करें', unlockP:'विज्ञापन समाप्त होने से पहले वापस न जाएं:',
+    adH:'🚀 विज्ञापन सत्यापन', adMsg:'टाइमर समाप्त होने से पहले वापस न जाएं, अन्यथा कोई कॉइन/वीडियो नहीं मिलेगा।',
+    adCancel:'⚠️ विज्ञापन रद्द! कुछ भी अनलॉक नहीं हुआ, फिर से देखें।', adContinue:'✅ आगे बढ़ें', adRetry:'🔗 फिर से विज्ञापन पर क्लिक करें',
+    adBrowser:'🔒 वेबऐप विज्ञापन ब्राउज़र', adLoading:'⏳ विज्ञापन लोड हो रहा है...',
+    autoPub:'ऑटो-अपलोड निर्धारित'
+  }
+};
+function T(k){return (I18N[siteLang]||I18N.en)[k]||I18N.en[k]||k;}
+
+const WORD_TR={
+  'movie':{bn:'মুভি',hi:'मूवी'},'movies':{bn:'মুভিজ',hi:'मूवीज़'},'series':{bn:'সিরিজ',hi:'सीरीज़'},
+  'action':{bn:'অ্যাকশন',hi:'एक्शन'},'comedy':{bn:'কমেডি',hi:'कॉमेडी'},'drama':{bn:'ড্রামা',hi:'ड्रामा'},
+  'horror':{bn:'হরর',hi:'हॉरर'},'thriller':{bn:'থ্রিলার',hi:'थ्रिलर'},'romantic':{bn:'রোমান্টিক',hi:'रोमांटिक'},
+  'romance':{bn:'রোমান্স',hi:'रोमांस'},'crime':{bn:'ক্রাইম',hi:'क्राइम'},'anime':{bn:'অ্যানিমে',hi:'एनीमे'},
+  'bangla':{bn:'বাংলা',hi:'बांग्ला'},'bengali':{bn:'বাংলা',hi:'बंगाली'},'hindi':{bn:'হিন্দি',hi:'हिन्दी'},
+  'english':{bn:'ইংরেজি',hi:'अंग्रेज़ी'},'dubbed':{bn:'ডাবড',hi:'डब्ड'},'tamil':{bn:'তামিল',hi:'तमिल'},
+  'telugu':{bn:'তেলেগু',hi:'तेलुगु'},'korean':{bn:'কোরিয়ান',hi:'कोरियन'},'adult':{bn:'অ্যাডাল্ট',hi:'एडल्ट'},
+  'point':{bn:'পয়েন্ট',hi:'पॉइंट'},'bachelor':{bn:'ব্যাচেলর',hi:'बैचलर'},'season':{bn:'সিজন',hi:'सीज़न'},
+  'episode':{bn:'এপিসোড',hi:'एपिसोड'},'part':{bn:'পার্ট',hi:'पार्ट'},'chapter':{bn:'চ্যাপ্টার',hi:'चैप्टर'},
+  'king':{bn:'কিং',hi:'किंग'},'love':{bn:'লাভ',hi:'लव'},'war':{bn:'ওয়ার',hi:'वॉर'},'man':{bn:'ম্যান',hi:'मैन'},
+  'dark':{bn:'ডার্ক',hi:'डार्क'},'night':{bn:'নাইট',hi:'नाइट'},'house':{bn:'হাউস',hi:'हाउस'},
+  'pushpa':{bn:'পুষ্পা',hi:'पुष्पा'},'pathaan':{bn:'পাঠান',hi:'पठान'},'jawan':{bn:'জওয়ান',hi:'जवान'},
+  'toofan':{bn:'তুফান',hi:'तूफ़ान'},'kgf':{bn:'কেজিএফ',hi:'केजीएफ'},'rrr':{bn:'আরআরআর',hi:'आरआरआर'},
+  'bahubali':{bn:'বাহুবলী',hi:'बाहुबली'},'baahubali':{bn:'বাহুবলী',hi:'बाहुबली'},
+  'avengers':{bn:'অ্যাভেঞ্জার্স',hi:'एवेंजर्स'},'spider':{bn:'স্পাইডার',hi:'स्पाइडर'},'iron':{bn:'আয়রন',hi:'आयरन'},
+  'batman':{bn:'ব্যাটম্যান',hi:'बैटमैन'},'superman':{bn:'সুপারম্যান',hi:'सुपरमैन'},'joker':{bn:'জোকার',hi:'जोकर'},
+  'deadpool':{bn:'ডেডপুল',hi:'डेडपूल'},'avatar':{bn:'অবতার',hi:'अवतार'},'titanic':{bn:'টাইটানিক',hi:'टाइटैनिक'},
+  'coming':{bn:'আসছে',hi:'आ रहा है'},'soon':{bn:'শীঘ্রই',hi:'जल्द'},'all':{bn:'সব',hi:'सभी'},
+  'full':{bn:'ফুল',hi:'फुल'},'new':{bn:'নতুন',hi:'नया'},'special':{bn:'স্পেশাল',hi:'स्पेशल'},
+  'the':{bn:'দ্য',hi:'द'},'of':{bn:'অফ',hi:'ऑफ'},'and':{bn:'অ্যান্ড',hi:'एंड'},'in':{bn:'ইন',hi:'इन'}
+};
+
+function latinToScriptWord(w, target){
+  const lw=w.toLowerCase();
+  if(WORD_TR[lw]&&WORD_TR[lw][target])return WORD_TR[lw][target];
+  if(!/^[a-z]+$/i.test(w))return w;
+  const bnDig=[['sh','শ'],['ch','চ'],['th','থ'],['kh','খ'],['ph','ফ'],['bh','ভ'],['gh','ঘ'],['dh','ধ'],['jh','ঝ'],['ng','ং'],['oo','উ'],['ee','ই'],['aa','আ']];
+  const bnMap={a:'আ',b:'ব',c:'ক',d:'দ',e:'এ',f:'ফ',g:'গ',h:'হ',i:'ই',j:'জ',k:'ক',l:'ল',m:'ম',n:'ন',o:'ও',p:'প',q:'ক',r:'র',s:'স',t:'ট',u:'উ',v:'ভ',w:'ও',x:'ক্স',y:'ই',z:'জ'};
+  const bnVow={a:'া',e:'ে',i:'ি',o:'ো',u:'ু'};
+  const hiDig=[['sh','श'],['ch','च'],['th','थ'],['kh','ख'],['ph','फ'],['bh','भ'],['gh','घ'],['dh','ध'],['jh','झ'],['ng','ंग'],['oo','ऊ'],['ee','ई'],['aa','आ']];
+  const hiMap={a:'अ',b:'ब',c:'क',d:'द',e:'ए',f:'फ',g:'ग',h:'ह',i:'इ',j:'ज',k:'क',l:'ल',m:'म',n:'न',o:'ओ',p:'प',q:'क',r:'र',s:'स',t:'ट',u:'उ',v:'व',w:'व',x:'क्स',y:'य',z:'ज़'};
+  const hiVow={a:'ा',e:'े',i:'ि',o:'ो',u:'ु'};
+  const digs=target==='bn'?bnDig:hiDig;
+  const cmap=target==='bn'?bnMap:hiMap;
+  const vmap=target==='bn'?bnVow:hiVow;
+  let out='', prevCons=false, i=0;
+  while(i<lw.length){
+    let matched=false;
+    for(const [dg,rep] of digs){
+      if(lw.startsWith(dg,i)){
+        out+=rep; prevCons=!(dg==='oo'||dg==='ee'||dg==='aa'); i+=dg.length; matched=true; break;
+      }
+    }
+    if(matched)continue;
+    const ch=lw[i];
+    if(prevCons&&vmap[ch]){out+=vmap[ch];prevCons=false;}
+    else{out+=(cmap[ch]||ch);prevCons=!'aeiou'.includes(ch);}
+    i++;
+  }
+  return out;
 }
+
+function trPostText(txt){
+  const s=String(txt||'');
+  if(!s||siteLang==='en')return s;
+  return s.replace(/[A-Za-z]+/g,w=>latinToScriptWord(w,siteLang));
+}
+function trTagText(txt){
+  const s=String(txt||'').trim();
+  if(!s||siteLang==='en')return s;
+  return s.split(',').map(part=>part.trim().replace(/[A-Za-z]+/g,w=>latinToScriptWord(w,siteLang))).join(', ');
+}
+
+function setSiteLang(l){
+  siteLang=l;
+  localStorage.setItem('site_ui_lang',l);
+  applySiteTranslations();
+}
+
+function applySiteTranslations(){
+  document.querySelectorAll('.ui-lang-b').forEach(b=>b.classList.toggle('active',b.getAttribute('data-uil')===siteLang));
+  const setTxt=(id,val)=>{const el=document.getElementById(id);if(el)el.innerText=val;};
+  const setHtml=(id,val)=>{const el=document.getElementById(id);if(el)el.innerHTML=val;};
+  setTxt('spl-sub',T('loading'));
+  const si=document.getElementById('search-inp');if(si)si.placeholder=T('searchPh');
+  setTxt('sh-title',T('recentSearch'));
+  setTxt('sh-clr-btn',T('clear'));
+  setTxt('cat-btn-lbl',T('catalogBtn'));
+  setTxt('cat-pg-hdr',T('catalogHdr'));
+  setTxt('det-hdr-t',T('detHdr'));
+  setTxt('det-blur-txt',T('tapReveal'));
+  setTxt('lbl-like-s',T('like')); setTxt('lbl-dl-s',T('dl')); setTxt('lbl-cmt-s',T('cmts'));
+  setTxt('det-tip-ban',T('tipBan'));
+  const box=document.getElementById('inline-tut-box');
+  setTxt('tut-toggle-btn',(box&&box.style.display==='block')?T('tutHide'):T('tutShow'));
+  setTxt('tut-tg-btn',T('tutTg'));
+  setTxt('btn-dl-main','⬇️ '+T('dl'));
+  setTxt('lbl-rate-it',T('rateIt')); setTxt('lbl-cmts-h',T('cmts'));
+  const ci=document.getElementById('cmt-inp');if(ci)ci.placeholder=T('cmtPh');
+  setTxt('fav-sec-h',T('favH')); setTxt('hist-sec-h',T('histH')); setTxt('hist-clr-btn',T('clear'));
+  setTxt('tools-h',T('toolsH')); setTxt('tools-sub',T('toolsSub'));
+  const ts=document.getElementById('tool-search');if(ts)ts.placeholder=T('toolsPh');
+  setTxt('ts-1',T('ts1')); setTxt('ts-2',T('ts2')); setTxt('ts-3',T('ts3'));
+  setTxt('upc-sec-h',T('upcH')); setTxt('promo-sec-h',T('promoH'));
+  setTxt('lbl-coins-u',T('coins'));
+  setTxt('ref-h',T('refH')); setTxt('ref-copy-btn',T('copy'));
+  setTxt('req-h',T('reqH')); setTxt('req-send-btn',T('send'));
+  setTxt('red-h',T('redH')); setTxt('red-btn',T('redeem'));
+  setTxt('vip-h',T('vipH'));
+  setTxt('ptab-coin',T('ptabCoin')); setTxt('ptab-bkash',T('ptabBkash')); setTxt('ptab-usd',T('ptabUsd'));
+  document.querySelectorAll('.pkg-ex-btn').forEach(b=>b.innerText=T('exchange'));
+  document.querySelectorAll('.pkg-buy-btn').forEach(b=>b.innerText=T('buyNow'));
+  setTxt('nav-t-home',T('navHome')); setTxt('nav-t-movie',T('navMovie')); setTxt('nav-t-series',T('navSeries'));
+  setTxt('nav-t-fav',T('navFav')); setTxt('nav-t-tools',T('navTools')); setTxt('nav-t-upc',T('navUpc')); setTxt('nav-t-prof',T('navProf'));
+  setHtml('wel-h',T('welTitle')); setTxt('wel-voice-btn',T('welVoice')); setTxt('wel-ok-btn','OK ✅');
+  setHtml('wel-items',[1,2,3,4,5].map(n=>`<div class="wel-item">${T('wel'+n)}</div>`).join(''));
+  setTxt('age-h',T('ageH')); setHtml('age-p',T('ageP')); setTxt('age-w',T('ageW')); setTxt('age-yes',T('ageY')); setTxt('age-no',T('ageN'));
+  setTxt('unlock-h',T('unlockH')); setTxt('unlock-p',T('unlockP'));
+  setTxt('ad-m-h',T('adH')); setTxt('ad-status-msg',T('adMsg')); setTxt('ad-action-btn',T('adContinue')); setTxt('ad-retry-btn',T('adRetry'));
+  setTxt('inapp-ad-ttl',T('adBrowser')); setTxt('inapp-ad-loader',T('adLoading'));
+  const mq=document.getElementById('marquee-txt');if(mq)mq.innerText=trPostText(defaultMarquee);
+
+  renderFilters();
+  renderTopSlider();
+  renderFeed();
+  renderFavs();
+  renderUpcoming();
+  if(document.getElementById('page-catalog').classList.contains('active'))renderYearCatalog();
+  if(document.getElementById('page-details').classList.contains('active')&&curFile){
+    document.getElementById('det-title').innerText=trPostText(curFile.title);
+    renderSelectors();
+    renderComments();
+  }
+  if(document.getElementById('page-tools').classList.contains('active'))renderTools();
+  if(document.getElementById('page-profile').classList.contains('active')){applyUserStateUI();if(earnState)renderEarnUI();}
+}
+
+/* === BANGLA / HINDI TO ENGLISH PHONETIC SEARCH (WITHOUT SHOWING BANGLA ON SITE) === */
+const BN_MAP={'অ':'o','আ':'a','ই':'i','ঈ':'i','উ':'u','ঊ':'u','ঋ':'ri','এ':'e','ঐ':'oi','ও':'o','ঔ':'ou','া':'a','ি':'i','ী':'i','ু':'u','ূ':'u','ৃ':'ri','ে':'e','ৈ':'oi','ো':'o','ৌ':'ou','্':'','ং':'ng','ঃ':'h','ঁ':'n','ক':'k','খ':'kh','গ':'g','ঘ':'gh','ঙ':'ng','চ':'ch','ছ':'ch','জ':'j','ঝ':'jh','ঞ':'n','ট':'t','ঠ':'th','ড':'d','ঢ':'dh','ণ':'n','ত':'t','থ':'th','দ':'d','ধ':'dh','ন':'n','প':'p','ফ':'f','ব':'b','ভ':'v','ম':'m','য':'j','র':'r','ল':'l','শ':'sh','ষ':'sh','স':'s','হ':'h','ড়':'r','ঢ়':'rh','য়':'y','ৎ':'t','০':'0','১':'1','২':'2','৩':'3','৪':'4','৫':'5','৬':'6','৭':'7','৮':'8','৯':'9'};
+const HI_MAP={'अ':'a','आ':'a','इ':'i','ई':'i','उ':'u','ऊ':'u','ए':'e','ऐ':'ai','ओ':'o','औ':'au','ा':'a','ि':'i','ी':'i','ु':'u','ू':'u','े':'e','ै':'ai','ो':'o','ौ':'au','्':'','ं':'n','ः':'h','ँ':'n','क':'k','ख':'kh','ग':'g','घ':'gh','च':'ch','छ':'ch','ज':'j','झ':'jh','ट':'t','ठ':'th','ड':'d','ढ':'dh','ण':'n','त':'t','थ':'th','द':'d','ध':'dh','न':'n','प':'p','फ':'f','ब':'b','भ':'bh','म':'m','य':'y','र':'r','ल':'l','व':'v','श':'sh','ष':'sh','स':'s','ह':'h'};
+const PHON_WORDS={'মুভি':'','সিরিজ':'','নাটক':'','ফিল্ম':'','ফুল':'','ডাউনলোড':'','বাংলা':'','হিন্দি':'','পয়েন্ট':'point','ব্যাচেলর':'bachelor','সিজন':'season','এপিসোড':'episode','ম্যান':'man','কিং':'king','লাভ':'love','ওয়ার':'war','হাউস':'house','স্পাইডার':'spider','আয়রন':'iron','পুষ্পা':'pushpa','পুস্পা':'pushpa','পাঠান':'pathaan','জওয়ান':'jawan','তুফান':'toofan','প্রিয়তমা':'priyotoma','কেজিএফ':'kgf','আরআরআর':'rrr','বাহুবলী':'bahubali','দঙ্গল':'dangal','অ্যাভেঞ্জার্স':'avengers','এভেঞ্জার্স':'avengers','টাইটানিক':'titanic','অবতার':'avatar','জোকার':'joker','ব্যাটম্যান':'batman','সুপারম্যান':'superman','ডেডপুল':'deadpool','मूवी':'','सीरीज़':'','सीरीज':'','पुष्पा':'pushpa','पठान':'pathaan','जवान':'jawan','बाहुबली':'bahubali','दंगल':'dangal'};
+
+function toLatinQuery(q){
+  let s=String(q||'').trim().toLowerCase();
+  for(const [k,v] of Object.entries(PHON_WORDS)){if(s.includes(k))s=s.split(k).join(' '+v+' ');}
+  s=s.replace(/ক্ষ/g,'kh').replace(/জ্ঞ/g,'g');
+  let out='';
+  for(const ch of s){out+=(BN_MAP[ch]!==undefined?BN_MAP[ch]:(HI_MAP[ch]!==undefined?HI_MAP[ch]:ch));}
+  return out.replace(/[^a-z0-9\s]/g,' ').replace(/\s+/g,' ').trim();
+}
+function skelStr(s){
+  return String(s||'').toLowerCase().replace(/[^a-z0-9]/g,'').replace(/ph/g,'f').replace(/bh/g,'v').replace(/oo/g,'u').replace(/ee/g,'i').replace(/aa/g,'a').replace(/[aeiouy]+/g,'').replace(/(.)\1+/g,'$1');
+}
+function fileMatchesQuery(f, rawQ){
+  const q=String(rawQ||'').trim().toLowerCase();
+  if(!q)return true;
+  const t=(f.title||'').toLowerCase(), n=(f.name||'').toLowerCase(), cats=getFileCats(f).join(' ').toLowerCase();
+  if(t.includes(q)||n.includes(q)||cats.includes(q))return true;
+  const qLat=toLatinQuery(q);
+  if(qLat.length>=2){
+    const tLat=toLatinQuery(t);
+    if(tLat.includes(qLat))return true;
+    const qTokens=qLat.split(' ').filter(Boolean);
+    if(qTokens.length&&qTokens.every(tok=>tLat.includes(tok)||skelStr(tLat).includes(skelStr(tok))))return true;
+    const qSk=skelStr(qLat), tSk=skelStr(tLat);
+    if(qSk.length>=3&&tSk.includes(qSk))return true;
+  }
+  return false;
+}
+
+function brandBadgeHtml(){return brandName?`<div class="brand-mark">${brandName}</div>`:'';}
 function getFileCats(f){
   if(!f)return ['All'];
   if(Array.isArray(f.categories)&&f.categories.length)return f.categories;
@@ -5643,8 +6742,18 @@ function getFileCats(f){
   if(!c||c==='All')return ['All'];
   return c.split(',').map(x=>x.trim()).filter(Boolean);
 }
-function isAdult(f){
-  return getFileCats(f).some(c=>c.includes('18'));
+function isAdult(f){return getFileCats(f).some(c=>c.includes('18'));}
+function getFileYearNum(f){
+  if(f.year&&/^\d{4}$/.test(String(f.year).trim()))return parseInt(f.year,10);
+  const m=String(f.title||'').match(/\b(19\d{2}|20\d{2})\b/);
+  return m?parseInt(m[1],10):0;
+}
+function sortFilesByYearName(arr){
+  return [...arr].sort((a,b)=>{
+    const ya=getFileYearNum(a), yb=getFileYearNum(b);
+    if(yb!==ya)return yb-ya;
+    return String(a.name||a.title||'').localeCompare(String(b.name||b.title||''),undefined,{sensitivity:'base'});
+  });
 }
 
 function ensureZoneSdk(zid){
@@ -5676,20 +6785,33 @@ document.addEventListener('click',function(e){
   const rect=btn.getBoundingClientRect(), sz=Math.max(rect.width,rect.height);
   r.style.width=r.style.height=sz+'px';
   r.style.left=(e.clientX-rect.left-sz/2)+'px'; r.style.top=(e.clientY-rect.top-sz/2)+'px';
-  btn.appendChild(r); setTimeout(()=>r.remove(),520);
+  btn.appendChild(r); setTimeout(()=>r.remove(),480);
 });
 
-let userId=123456789; const urlP=new URLSearchParams(window.location.search);
-if(tg?.initDataUnsafe?.user){const u=tg.initDataUnsafe.user;userId=u.id;localStorage.setItem("tg_user_id",userId);const fn=(u.first_name+" "+(u.last_name||"")).trim();document.getElementById('u-name').innerText=fn;document.getElementById('nav-av').innerText=fn.slice(0,2).toUpperCase();if(u.photo_url)document.getElementById('u-pic').src=u.photo_url;}
-else if(urlP.get('uid')){userId=parseInt(urlP.get('uid'));localStorage.setItem("tg_user_id",userId);}
-else if(localStorage.getItem("tg_user_id"))userId=parseInt(localStorage.getItem("tg_user_id"));
-document.getElementById('u-id').innerText=userId; document.getElementById('ref-inp').value=`https://t.me/${botUsername}?start=${userId}`;
+let userId=123456789, userFullName='User', userPhotoUrl='';
+const urlP=new URLSearchParams(window.location.search);
+if(tg?.initDataUnsafe?.user){
+  const u=tg.initDataUnsafe.user;
+  userId=u.id;
+  localStorage.setItem("tg_user_id",userId);
+  userFullName=(u.first_name+" "+(u.last_name||"")).trim()||'User';
+  userPhotoUrl=u.photo_url||'';
+  document.getElementById('u-name').innerText=userFullName;
+  document.getElementById('nav-av').innerText=userFullName.slice(0,2).toUpperCase();
+  if(userPhotoUrl)document.getElementById('u-pic').src=userPhotoUrl;
+  else document.getElementById('u-pic').src=`/api/avatar/${userId}?n=${encodeURIComponent(userFullName)}`;
+}else if(urlP.get('uid')){
+  userId=parseInt(urlP.get('uid'));
+  localStorage.setItem("tg_user_id",userId);
+}else if(localStorage.getItem("tg_user_id")){
+  userId=parseInt(localStorage.getItem("tg_user_id"));
+}
+document.getElementById('u-id').innerText=userId;
+document.getElementById('ref-inp').value=`https://t.me/${botUsername}?start=${userId}`;
+if(!userPhotoUrl)document.getElementById('u-pic').src=`/api/avatar/${userId}?n=${encodeURIComponent(userFullName)}`;
 
 let welcomeVoicePlayed=false;
-function getWelcomePhrase(){
-  let cn=siteName.replace(/\bbot\b/gi,'').trim()||siteName;
-  return `Welcome to our ${cn} Bot`;
-}
+function getWelcomePhrase(){let cn=siteName.replace(/\bbot\b/gi,'').trim()||siteName;return `Welcome to our ${cn} Bot`;}
 function playWelcomeVoice(forceReplay){
   if(welcomeVoicePlayed&&!forceReplay)return;
   welcomeVoicePlayed=true;
@@ -5709,9 +6831,7 @@ function playWelcomeVoice(forceReplay){
     }catch(e){}
   });
 }
-function ensureWelcomeVoice(){
-  if(!welcomeVoicePlayed)playWelcomeVoice(false);
-}
+function ensureWelcomeVoice(){if(!welcomeVoicePlayed)playWelcomeVoice(false);}
 function maybeShowWelcome(){
   if(!sessionStorage.getItem('wel_seen')){
     document.getElementById('welcome-modal').style.display='flex';
@@ -5719,14 +6839,15 @@ function maybeShowWelcome(){
     document.addEventListener('pointerdown',()=>ensureWelcomeVoice(),{once:true});
   }
 }
-function closeWelcome(){
-  ensureWelcomeVoice();
-  sessionStorage.setItem('wel_seen','1');
-  document.getElementById('welcome-modal').style.display='none';
-}
+function closeWelcome(){ensureWelcomeVoice();sessionStorage.setItem('wel_seen','1');document.getElementById('welcome-modal').style.display='none';}
 
-let userState=initialUserState||{balance:0,is_premium:false,expiry:null,history:[],favorites:[],unlocked_files:{}};
-let activeCat='All',activeLang='All',activeType='all',pendingCat=null,curFile=null,curSeasonIdx=0,curSelectedLang=null,feedLimit=15,lastFilteredLen=0;
+let userState=initialUserState||{balance:0,is_premium:false,expiry:null,history:[],favorites:[],search_history:[],unlocked_files:{}};
+let searchHistory=[];
+try{searchHistory=JSON.parse(localStorage.getItem('sh_'+userId)||'[]');}catch(e){searchHistory=[];}
+if(Array.isArray(userState.search_history)&&userState.search_history.length)searchHistory=userState.search_history;
+
+let activeCat='All',activeLang='All',activeType='all',pendingCat=null,curFile=null,curSeasonIdx=0,curSelectedLang=null,feedLimit=10,lastFilteredLen=0;
+let catalogType='all', catalogYear='All';
 let blurTimers={}, detBlurTimer=null, curTutId=(tutorialsList.length?tutorialsList[0]._id:'default');
 
 function openTgLink(u){
@@ -5737,40 +6858,55 @@ function openTgLink(u){
   }catch(e){}
   window.open(u,'_blank')||(window.location.href=u);
 }
+
 function applyUserStateUI(){
   document.getElementById('hdr-bal').innerText=userState.balance||0;
   document.getElementById('u-bal').innerText=userState.balance||0;
   if(userState.is_premium){
-    document.getElementById('u-prem-status').innerHTML='💎 Premium Member';
+    document.getElementById('u-prem-status').innerHTML=T('premMem');
     document.getElementById('u-prem-status').style.background='#ede9fe';
     document.getElementById('u-prem-status').style.color='#5b21b6';
-    document.getElementById('u-prem-exp').innerText='Expiry: '+(userState.expiry||'');
+    document.getElementById('u-prem-exp').innerText=T('expiry')+': '+(userState.expiry||'');
+  } else {
+    document.getElementById('u-prem-status').innerHTML=T('regMem');
+  }
+  if(Array.isArray(userState.search_history)&&userState.search_history.length){
+    searchHistory=userState.search_history;
+    try{localStorage.setItem('sh_'+userId,JSON.stringify(searchHistory));}catch(e){}
+    renderSearchHistory();
   }
   renderFavs();
 }
-async function loadUser(){try{const r=await fetch('/api/user/'+userId+'?_t='+Date.now(),{cache:'no-store'});userState=await r.json();applyUserStateUI();}catch(e){}}
-applyUserStateUI();
+async function loadUser(){
+  try{
+    const r=await fetch('/api/user/'+userId+'?_t='+Date.now(),{
+      method:userFullName!=='User'?'POST':'GET',
+      headers:userFullName!=='User'?{'Content-Type':'application/json'}:{},
+      body:userFullName!=='User'?JSON.stringify({full_name:userFullName,photo_url:userPhotoUrl}):undefined,
+      cache:'no-store'
+    });
+    userState=await r.json();
+    applyUserStateUI();
+  }catch(e){}
+}
 
 function hideSplash(){
   const sp=document.getElementById('app-splash');
   if(!sp||sp.classList.contains('hide'))return;
   document.body.classList.add('ready');
   sp.classList.add('hide');
-  setTimeout(()=>{sp.style.display='none';maybeShowWelcome();},280);
+  setTimeout(()=>{sp.style.display='none';maybeShowWelcome();},260);
 }
 
 async function hydrateAppFast(){
-  const safety=setTimeout(hideSplash,4500);
+  const safety=setTimeout(hideSplash,4200);
   try{
-    if(allFiles.length>0){
-      renderTopSlider();
-      renderFeed();
-      setTimeout(hideSplash,350);
-    }
+    applySiteTranslations();
+    if(allFiles.length>0)setTimeout(hideSplash,300);
     const r=await fetch('/api/home_data?uid='+userId+'&_t='+Date.now(),{cache:'no-store'});
     const d=await r.json();
     if(Array.isArray(d.files)){
-      allFiles=d.files;
+      allFiles=sortFilesByYearName(d.files);
       renderTopSlider();
       renderFeed();
       renderFavs();
@@ -5778,6 +6914,9 @@ async function hydrateAppFast(){
     if(d.user){
       userState=d.user;
       applyUserStateUI();
+    }
+    if(userFullName!=='User'||userPhotoUrl){
+      fetch('/api/user/'+userId,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({full_name:userFullName,photo_url:userPhotoUrl})}).catch(()=>{});
     }
   }catch(e){}
   clearTimeout(safety);
@@ -5793,32 +6932,84 @@ async function hydrateAppFast(){
   },700);
 }
 
-function toggleSearch(){const d=document.getElementById('search-drawer');d.classList.toggle('open');if(d.classList.contains('open'))document.getElementById('search-inp').focus();}
+/* === SEARCH DRAWER + SEARCH HISTORY + DELETE + DEBOUNCE === */
+function toggleSearch(){
+  const d=document.getElementById('search-drawer');
+  d.classList.toggle('open');
+  if(d.classList.contains('open')){
+    renderSearchHistory();
+    document.getElementById('search-inp').focus();
+    window.scrollTo({top:0,behavior:'smooth'});
+  }
+}
+function renderSearchHistory(){
+  const wrap=document.getElementById('sh-wrap'), chips=document.getElementById('sh-chips');
+  if(!wrap||!chips)return;
+  if(!searchHistory.length){wrap.style.display='none';chips.innerHTML='';return;}
+  wrap.style.display='block';
+  chips.innerHTML=searchHistory.map((q,idx)=>`<div class="sh-chip" onclick="useSearchHist(${idx})"><span>🕒 ${q.replace(/</g,'&lt;')}</span><button class="sh-del" onclick="event.stopPropagation();delSearchHist(${idx})">✕</button></div>`).join('');
+}
+function saveSearchHistory(q){
+  const clean=String(q||'').trim();
+  if(clean.length<2)return;
+  searchHistory=[clean,...searchHistory.filter(x=>x.toLowerCase()!==clean.toLowerCase())].slice(0,25);
+  try{localStorage.setItem('sh_'+userId,JSON.stringify(searchHistory));}catch(e){}
+  renderSearchHistory();
+  fetch('/api/search_history',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,action:'add',query:clean})}).catch(()=>{});
+}
+function useSearchHist(idx){
+  const q=searchHistory[idx]; if(!q)return;
+  const inp=document.getElementById('search-inp'); inp.value=q;
+  feedLimit=10; renderFeed();
+}
+function delSearchHist(idx){
+  const q=searchHistory[idx]; if(!q)return;
+  searchHistory.splice(idx,1);
+  try{localStorage.setItem('sh_'+userId,JSON.stringify(searchHistory));}catch(e){}
+  renderSearchHistory();
+  fetch('/api/search_history',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,action:'delete',query:q})}).catch(()=>{});
+}
+function clearSearchHistory(){
+  searchHistory=[];
+  try{localStorage.setItem('sh_'+userId,'[]');}catch(e){}
+  renderSearchHistory();
+  fetch('/api/search_history',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,action:'clear'})}).catch(()=>{});
+}
+let searchDeb=null, searchSaveDeb=null;
+function onSearchKeyUp(ev){
+  if(ev&&ev.key==='Enter'){commitSearchAction();return;}
+  if(searchDeb)clearTimeout(searchDeb);
+  searchDeb=setTimeout(()=>{feedLimit=10;renderFeed();},180);
+  if(searchSaveDeb)clearTimeout(searchSaveDeb);
+  const v=document.getElementById('search-inp').value.trim();
+  if(v.length>=2)searchSaveDeb=setTimeout(()=>saveSearchHistory(v),1300);
+}
+function commitSearchAction(){
+  const v=document.getElementById('search-inp').value.trim();
+  if(v)saveSearchHistory(v);
+  feedLimit=10; renderFeed();
+}
 
 function renderFilters(){
-  let cH=`<div class="cat-pill ${activeCat==='All'?'active':''}" onclick="setCat('All')">All</div>`;
-  categories.forEach(c=>{const i18=c.includes('18');cH+=`<div class="cat-pill ${activeCat===c?'active':(i18?'adult':'')}" onclick="setCat('${c.replace(/'/g,"\\'")}')">${i18?'🔞 ':''}${c}</div>`;});
+  let cH=`<div class="cat-pill ${activeCat==='All'?'active':''}" onclick="setCat('All')">${T('all')}</div>`;
+  categories.forEach(c=>{const i18=c.includes('18');cH+=`<div class="cat-pill ${activeCat===c?'active':(i18?'adult':'')}" onclick="setCat('${c.replace(/'/g,"\\'")}')">${i18?'🔞 ':''}${trTagText(c)}</div>`;});
   document.getElementById('cat-pills').innerHTML=cH;
   if(dbLanguages.length>0){
     document.getElementById('lang-pills').style.display='flex';
-    document.getElementById('lang-pills').innerHTML=['All',...dbLanguages].map(l=>`<div class="lang-pill ${activeLang===l?'active':''}" onclick="setLang('${l.replace(/'/g,"\\'")}')">${l==='All'?'All Languages':l}</div>`).join('');
+    document.getElementById('lang-pills').innerHTML=['All',...dbLanguages].map(l=>`<div class="lang-pill ${activeLang===l?'active':''}" onclick="setLang('${l.replace(/'/g,"\\'")}')">${l==='All'?T('allLangs'):trTagText(l)}</div>`).join('');
   } else document.getElementById('lang-pills').style.display='none';
 }
-function setCat(c){if(c.includes('18')&&sessionStorage.getItem('age_18_ok')!=='1'){pendingCat=c;document.getElementById('age-modal').style.display='flex';return;}activeCat=c;feedLimit=15;renderFilters();renderFeed();}
-function confirm18(){sessionStorage.setItem('age_18_ok','1');document.getElementById('age-modal').style.display='none';if(pendingCat){activeCat=pendingCat;pendingCat=null;feedLimit=15;renderFilters();renderFeed();}}
-function deny18(){pendingCat=null;document.getElementById('age-modal').style.display='none';activeCat='All';feedLimit=15;renderFilters();renderFeed();}
-function setLang(l){activeLang=l;feedLimit=15;renderFilters();renderFeed();}
-renderFilters();
+function setCat(c){if(c.includes('18')&&sessionStorage.getItem('age_18_ok')!=='1'){pendingCat=c;document.getElementById('age-modal').style.display='flex';return;}activeCat=c;feedLimit=10;renderFilters();renderFeed();}
+function confirm18(){sessionStorage.setItem('age_18_ok','1');document.getElementById('age-modal').style.display='none';if(pendingCat){activeCat=pendingCat;pendingCat=null;feedLimit=10;renderFilters();renderFeed();}}
+function deny18(){pendingCat=null;document.getElementById('age-modal').style.display='none';activeCat='All';feedLimit=10;renderFilters();renderFeed();}
+function setLang(l){activeLang=l;feedLimit=10;renderFilters();renderFeed();}
 
 function matchesType(f){
   if(activeType==='movie')return f.type!=='series';
   if(activeType==='series')return f.type==='series';
   return true;
 }
-
-function topScore(f){
-  return ((f.views||0)*3)+((f.likes||[]).length*5)+((f.ratings||[]).length*2);
-}
+function topScore(f){return ((f.views||0)*3)+((f.likes||[]).length*5)+((f.ratings||[]).length*2);}
 
 function renderTopSlider(){
   let base=allFiles.filter(f=>matchesType(f)&&!isAdult(f));
@@ -5826,11 +7017,17 @@ function renderTopSlider(){
   const sec=document.getElementById('pinned-section');
   if(!tops.length){sec.style.display='none';return;}
   sec.style.display='block';
-  document.getElementById('home-pinned-head').innerText=activeType==='movie'?'🔥 Top Movies':(activeType==='series'?'🔥 Top Series':'🔥 Top Movies & Series');
-  document.getElementById('pinned-list').innerHTML=tops.map((f,idx)=>`<div class="pin-card" onclick="openDetails('${f._id}')"><div class="pin-img-w"><img loading="${idx<3?'eager':'lazy'}" decoding="async" src="${f.thumb_url||'/poster/default'}"><div class="pin-tag">🔥 Top #${idx+1}</div>${brandBadgeHtml()}<div class="pin-views">⬇️ ${f.views||0}</div></div><div class="pin-t">${f.title}</div></div>`).join('');
+  document.getElementById('home-pinned-head').innerText=activeType==='movie'?T('topMov'):(activeType==='series'?T('topSer'):T('topAll'));
+  document.getElementById('pinned-list').innerHTML=tops.map((f,idx)=>`<div class="pin-card" onclick="openDetails('${f._id}')"><div class="pin-img-w"><img loading="${idx<3?'eager':'lazy'}" decoding="async" src="${f.thumb_url||'/poster/default'}"><div class="pin-tag">🔥 #${idx+1}</div>${brandBadgeHtml()}<div class="pin-views">⬇️ ${f.views||0}</div></div><div class="pin-t">${trPostText(f.title)}</div></div>`).join('');
 }
 
-function timeAgo(iso){if(!iso)return 'Recently';const s=Math.floor((new Date()-new Date(iso))/1000);if(s<3600)return Math.max(1,Math.floor(s/60))+' min ago';if(s<86400)return Math.floor(s/3600)+' hr ago';return new Date(iso).toLocaleDateString();}
+function timeAgo(iso){
+  if(!iso)return T('recent');
+  const s=Math.floor((new Date()-new Date(iso))/1000);
+  if(s<3600)return Math.max(1,Math.floor(s/60))+' '+T('minAgo');
+  if(s<86400)return Math.floor(s/3600)+' '+T('hrAgo');
+  return new Date(iso).toLocaleDateString();
+}
 
 function revealCardPoster(key, fid, ev){
   const img=document.getElementById('pimg-'+key);
@@ -5858,13 +7055,14 @@ function buildPosterCardHtml(f, i, pfx, badgeHtml){
   const key=`${pfx}_${f._id}`;
   const imgCls=adult?'adult-blur':'';
   const tapAttr=adult?`onclick="revealCardPoster('${key}','${f._id}',event)"`:'';
-  const blurOv=adult?`<div class="blur-ov" id="blurov-${key}"><span>🔞 Tap Poster to View</span></div>`:'';
-  const catLbl=getFileCats(f).join(', ');
-  return `<div class="feed-card" onclick="openDetails('${f._id}')"><div class="feed-img-w" ${tapAttr}><img id="pimg-${key}" class="${imgCls}" loading="${i<2?'eager':'lazy'}" decoding="async" src="${f.thumb_url||'/poster/default'}">${badgeHtml}${brandBadgeHtml()}${blurOv}</div><div class="feed-body"><div class="feed-title">${f.title}</div><div class="feed-meta"><span>${timeAgo(f.created_at)}</span><span>${catLbl} ${f.language?'• '+f.language:''}</span></div></div></div>`;
+  const blurOv=adult?`<div class="blur-ov" id="blurov-${key}"><span>${T('tapView')}</span></div>`:'';
+  const catLbl=trTagText(getFileCats(f).join(', '));
+  const langLbl=f.language?(' • '+trTagText(f.language)):'';
+  return `<div class="feed-card" onclick="openDetails('${f._id}')"><div class="feed-img-w" ${tapAttr}><img id="pimg-${key}" class="${imgCls}" loading="${i<2?'eager':'lazy'}" decoding="async" src="${f.thumb_url||'/poster/default'}">${badgeHtml}${brandBadgeHtml()}${blurOv}</div><div class="feed-body"><div class="feed-title">${trPostText(f.title)}</div><div class="feed-meta"><span>${timeAgo(f.created_at)}</span><span>${catLbl}${langLbl}</span></div></div></div>`;
 }
 
 function renderFeed(){
-  const q=(document.getElementById('search-inp').value||'').toLowerCase();
+  const rawQ=(document.getElementById('search-inp').value||'').trim();
   const list=allFiles.filter(f=>{
     if(!matchesType(f))return false;
     const fCats=getFileCats(f);
@@ -5877,45 +7075,125 @@ function renderFeed(){
       const langs=getFileAvailLangs(f);
       if((f.language||'')!==activeLang && !langs.includes(activeLang))return false;
     }
-    if(q&&!f.title.toLowerCase().includes(q))return false;
+    if(rawQ&&!fileMatchesQuery(f,rawQ))return false;
     return true;
   });
   lastFilteredLen=list.length;
   const shown=list.slice(0,feedLimit);
   let h='';
   shown.forEach((f,i)=>{
-    const tl=f.type==='series'?'📺 Series':(f.is_premium?'💎 VIP':'🎬 Movie');
-    h+=buildPosterCardHtml(f,i,'feed',`<div class="b-new">🆕 New</div><div class="b-type">${tl}</div>`);
-    if((i+1)%3===0&&promotions.length>0)h+=`<div class="car-wrap">`+promotions.map(p=>`<div class="p-slide" onclick="openTgLink('${p.link}')"><img loading="lazy" decoding="async" src="${p.image||'/poster/default'}"><div class="p-slide-b"><div style="font-size:14px;font-weight:700;margin-bottom:6px;">${p.title}</div><button class="watch-pill">Watch Now</button></div></div>`).join('')+`</div>`;
+    const tl=f.type==='series'?T('badgeSer'):(f.is_premium?T('badgeVip'):T('badgeMov'));
+    h+=buildPosterCardHtml(f,i,'feed',`<div class="b-new">${T('badgeNew')}</div><div class="b-type">${tl}</div>`);
+    if((i+1)%4===0&&promotions.length>0)h+=`<div class="car-wrap">`+promotions.map(p=>`<div class="p-slide" onclick="openTgLink('${p.link}')"><img loading="lazy" decoding="async" src="${p.image||'/poster/default'}"><div class="p-slide-b"><div style="font-size:14px;font-weight:700;margin-bottom:6px;">${trPostText(p.title)}</div><button class="watch-pill">${T('watchNow')}</button></div></div>`).join('')+`</div>`;
   });
   if(list.length>feedLimit){
-    h+=`<button class="btn-p" style="margin:6px 0 16px 0;" onclick="loadMoreFeed()">⬇️ Load More (${list.length-feedLimit} more)</button>`;
+    h+=`<button class="btn-p" style="margin:6px 0 18px 0;" onclick="loadMoreFeed()">${T('loadMore')} (${list.length-feedLimit} ${T('remaining')})</button>`;
   }
-  document.getElementById('feed-list').innerHTML=h||"<p style='text-align:center;color:#777;padding:30px;'>কোনো ভিডিও পাওয়া যায়নি!</p>";
+  if(!h){
+    const safeQ=rawQ.replace(/"/g,'&quot;');
+    h=`<div class="notfound-card">
+      <div style="font-size:38px;margin-bottom:6px;">🔎</div>
+      <h3 style="margin:0 0 6px 0;color:#0f172a;">${T('notFoundT')}</h3>
+      <p style="margin:0 0 12px 0;font-size:12.5px;color:#64748b;">${T('notFoundSub')}</p>
+      <div style="display:flex;gap:8px;">
+        <input type="text" id="nf-req-inp" class="s-input" value="${safeQ}" placeholder="${T('reqPh')}">
+        <button class="btn-p" style="width:auto;padding:0 16px;white-space:nowrap;" onclick="sendNotFoundRequest()">${T('reqBtn')}</button>
+      </div>
+    </div>`;
+  }
+  document.getElementById('feed-list').innerHTML=h;
 }
-function loadMoreFeed(){feedLimit+=15;renderFeed();}
-window.addEventListener('scroll',()=>{
-  if(document.getElementById('page-home').classList.contains('active')&&feedLimit<lastFilteredLen&&(window.innerHeight+window.scrollY)>=document.body.offsetHeight-350){
-    loadMoreFeed();
-  }
-},{passive:true});
+function loadMoreFeed(){feedLimit+=10;renderFeed();}
+
+async function sendNotFoundRequest(){
+  const inp=document.getElementById('nf-req-inp');
+  const name=(inp?inp.value:'').trim();
+  if(!name)return;
+  const r=await fetch('/api/request_movie',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,full_name:userFullName,movie_name:name,source:'Search Not Found'})});
+  const d=await r.json();
+  alert(d.msg);
+}
+
+/* === YEAR-WISE NO-POSTER MOVIE & SERIES LIST === */
+function openYearCatalog(){
+  document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+  document.getElementById('page-catalog').classList.add('active');
+  window.scrollTo(0,0);
+  renderYearCatalog();
+}
+function closeYearCatalog(){
+  document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+  document.getElementById('page-home').classList.add('active');
+}
+function renderYearCatalog(){
+  const typeBtns=[['all',T('all')],['movie',T('badgeMov')],['series',T('badgeSer')]];
+  document.getElementById('cat-type-row').innerHTML=typeBtns.map(([tp,lbl])=>`<button class="s-tab ${catalogType===tp?'active':''}" onclick="catalogType='${tp}';renderYearCatalog()">${lbl}</button>`).join('');
+
+  const base=allFiles.filter(f=>{
+    if(isAdult(f))return false;
+    if(catalogType==='movie'&&f.type==='series')return false;
+    if(catalogType==='series'&&f.type!=='series')return false;
+    return true;
+  });
+
+  const ySet=new Set();
+  base.forEach(f=>{
+    const yn=getFileYearNum(f);
+    ySet.add(yn>0?String(yn):'Other');
+  });
+  const years=[...ySet].filter(y=>/^\d{4}$/.test(y)).sort((a,b)=>parseInt(b)-parseInt(a));
+  if(ySet.has('Other'))years.push('Other');
+  if(catalogYear!=='All'&&!ySet.has(catalogYear))catalogYear='All';
+
+  const ypH=[`<div class="cat-pill ${catalogYear==='All'?'active':''}" onclick="catalogYear='All';renderYearCatalog()">${T('allYears')}</div>`]
+    .concat(years.map(y=>`<div class="cat-pill ${catalogYear===y?'active':''}" onclick="catalogYear='${y}';renderYearCatalog()">${y==='Other'?T('other'):y}</div>`)).join('');
+  document.getElementById('cat-year-pills').innerHTML=ypH;
+
+  const shown=sortFilesByYearName(base.filter(f=>{
+    if(catalogYear==='All')return true;
+    const yn=getFileYearNum(f);
+    return (yn>0?String(yn):'Other')===catalogYear;
+  }));
+
+  document.getElementById('cat-count-lbl').innerText=`📊 Total: ${shown.length}`;
+  document.getElementById('cat-box-list').innerHTML=shown.map(f=>{
+    const yn=getFileYearNum(f);
+    const yStr=yn>0?String(yn):T('other');
+    const tpStr=f.type==='series'?T('badgeSer'):T('badgeMov');
+    const langs=getFileAvailLangs(f);
+    const langTxt=langs.length?trTagText(langs.join(', ')):(f.language?trTagText(f.language):'Original / Default');
+    return `<div class="cat-item-box" onclick="openDetails('${f._id}')">
+      <div style="min-width:0;flex:1;">
+        <div class="cat-item-title">${trPostText(f.name||f.title)}</div>
+        <div class="cat-item-meta">
+          <span class="cat-yr-b">📅 ${yStr}</span>
+          <span class="cat-tp-b">${tpStr}</span>
+          <span class="cat-ln-b">🌐 ${langTxt}</span>
+        </div>
+      </div>
+      <div style="font-size:18px;color:#4f46e5;">❯</div>
+    </div>`;
+  }).join('')||`<p style="text-align:center;color:#64748b;padding:24px;">No items found.</p>`;
+}
 
 function renderFavs(){
   const favIds=[...(userState.favorites||[])];
   const favIts=allFiles.filter(f=>favIds.includes(f._id));
-  document.getElementById('fav-list').innerHTML=favIts.map((f,i)=>buildPosterCardHtml(f,i,'fav',`<div class="b-new">🔖 Saved</div>`)).join('')||"<p style='text-align:center;color:#777;padding:20px;'>কোনো ফেভারিট ভিডিও সেভ করা নেই!</p>";
+  document.getElementById('fav-list').innerHTML=favIts.map((f,i)=>buildPosterCardHtml(f,i,'fav',`<div class="b-new">${T('badgeSaved')}</div>`)).join('')||`<p style='text-align:center;color:#777;padding:20px;'>${T('noFav')}</p>`;
 
   const histIds=(userState.history||[]).filter(id=>!favIds.includes(id));
   const histIts=allFiles.filter(f=>histIds.includes(f._id));
-  document.getElementById('hist-list').innerHTML=histIts.map((f,i)=>buildPosterCardHtml(f,i,'hist',`<div class="b-new" style="background:#475569;">🕒 Watched</div>`)).join('')||"<p style='text-align:center;color:#777;padding:18px;'>কোনো ওয়াচ হিস্টোরি নেই!</p>";
+  document.getElementById('hist-list').innerHTML=histIts.map((f,i)=>buildPosterCardHtml(f,i,'hist',`<div class="b-new" style="background:#475569;">${T('badgeWatched')}</div>`)).join('')||`<p style='text-align:center;color:#777;padding:18px;'>${T('noHist')}</p>`;
 }
 async function clearHistory(){
   userState.history=[];
   renderFavs();
   await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'clear_history',uid:userId})});
 }
-function renderUpcoming(){document.getElementById('upcoming-list').innerHTML=upcomingList.map(u=>`<div class="feed-card"><div class="feed-img-w"><img loading="lazy" decoding="async" src="${u.thumb_url||'/poster/default'}"><div class="b-new">📅 UPCOMING</div>${brandBadgeHtml()}<div class="b-type">🕒 ${u.release_time}</div></div><div class="feed-body"><div class="feed-title">${u.title}</div><div class="feed-meta"><span>Release: ${u.release_time}</span></div></div></div>`).join('')||"<p style='text-align:center;color:#777;padding:20px;'>কোনো আপকামিং শিডিউল নেই!</p>";document.getElementById('promo-full-list').innerHTML=promotions.map(p=>`<div class="feed-card" onclick="openTgLink('${p.link}')"><div class="feed-img-w"><img loading="lazy" decoding="async" src="${p.image||'/poster/default'}"><div class="b-new">⭐ PROMO</div></div><div class="feed-body"><div class="feed-title">${p.title}</div></div></div>`).join('');}
-renderUpcoming();
+function renderUpcoming(){
+  document.getElementById('upcoming-list').innerHTML=upcomingList.map(u=>`<div class="feed-card"><div class="feed-img-w"><img loading="lazy" decoding="async" src="${u.thumb_url||'/poster/default'}"><div class="b-new">${T('badgeUpc')}</div>${brandBadgeHtml()}<div class="b-type">🕒 ${trPostText(u.release_time)}</div></div><div class="feed-body"><div class="feed-title">${trPostText(u.title)}</div><div class="feed-meta"><span>${T('release')}: ${trPostText(u.release_time)}</span><span>${u.scheduled?('🚀 '+T('autoPub')):''}</span></div></div></div>`).join('')||`<p style='text-align:center;color:#777;padding:20px;'>${T('noUpc')}</p>`;
+  document.getElementById('promo-full-list').innerHTML=promotions.map(p=>`<div class="feed-card" onclick="openTgLink('${p.link}')"><div class="feed-img-w"><img loading="lazy" decoding="async" src="${p.image||'/poster/default'}"><div class="b-new">${T('badgePromo')}</div></div><div class="feed-body"><div class="feed-title">${trPostText(p.title)}</div></div></div>`).join('');
+}
 
 function handleDetPosterTap(){
   if(!curFile||!isAdult(curFile))return;
@@ -5926,10 +7204,7 @@ function handleDetPosterTap(){
     if(detBlurTimer)clearTimeout(detBlurTimer);
     const bsec=Number(adConfig.blur_sec||0);
     if(bsec>0){
-      detBlurTimer=setTimeout(()=>{
-        img.classList.add('adult-blur');
-        ov.style.display='flex';
-      },bsec*1000);
+      detBlurTimer=setTimeout(()=>{img.classList.add('adult-blur');ov.style.display='flex';},bsec*1000);
     }
   }
 }
@@ -5940,29 +7215,39 @@ function openDetails(id){
   document.getElementById('main-chrome').style.display='none'; document.getElementById('bottom-nav').style.display='none'; document.getElementById('float-search-btn').style.display='none';
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active')); document.getElementById('page-details').classList.add('active'); document.getElementById('cmt-bar').style.display='flex'; window.scrollTo(0,0);
   const tb=document.getElementById('inline-tut-box'), tv=document.getElementById('det-tut-vid'), tbtn=document.getElementById('tut-toggle-btn');
-  tv.pause(); tb.style.display='none'; tbtn.innerText='❓ Need help? Watch the tutorial';
+  tv.pause(); tb.style.display='none'; tbtn.innerText=T('tutShow');
   const dp=document.getElementById('det-poster'), dbov=document.getElementById('det-blur-ov');
   dp.src=curFile.thumb_url||'/poster/default';
   document.getElementById('det-brand-slot').innerHTML=brandBadgeHtml();
   if(detBlurTimer){clearTimeout(detBlurTimer);detBlurTimer=null;}
   if(isAdult(curFile)){dp.classList.add('adult-blur');dbov.style.display='flex';}
   else{dp.classList.remove('adult-blur');dbov.style.display='none';}
-  document.getElementById('det-title').innerText=curFile.title;
+  document.getElementById('det-title').innerText=trPostText(curFile.title);
+  const cmtCnt=(curFile.comments&&curFile.comments.length)?curFile.comments.length:(curFile.comments_count||0);
   document.getElementById('det-likes').innerText=(curFile.likes||[]).length; document.getElementById('det-views').innerText=curFile.views||0;
-  document.getElementById('det-cmts-cnt').innerText=(curFile.comments||[]).length; document.getElementById('cmt-cnt-h').innerText=(curFile.comments||[]).length;
+  document.getElementById('det-cmts-cnt').innerText=cmtCnt; document.getElementById('cmt-cnt-h').innerText=cmtCnt;
   const fLangs=getFileAvailLangs(curFile);
   let tags=[]; if(curFile.year)tags.push(curFile.year);
   getFileCats(curFile).forEach(c=>{if(c&&c!=='All'&&!tags.includes(c))tags.push(c);});
   if(fLangs.length)fLangs.forEach(l=>{if(!tags.includes(l))tags.push(l);}); else if(curFile.language)tags.push(curFile.language);
-  document.getElementById('det-tags').innerHTML=tags.map(t=>`<span class="d-tag">${t}</span>`).join('');
-  document.getElementById('btn-save').innerText=(userState.favorites||[]).includes(id)?'✅ Saved':'🔖 Save';
-  document.getElementById('btn-like').innerText=(curFile.likes||[]).includes(userId)?'❤️ Liked':'🤍 Like';
+  document.getElementById('det-tags').innerHTML=tags.map(t=>`<span class="d-tag">${trTagText(t)}</span>`).join('');
+  document.getElementById('btn-save').innerText=(userState.favorites||[]).includes(id)?('✅ '+T('saved')):('🔖 '+T('save'));
+  document.getElementById('btn-like').innerText=(curFile.likes||[]).includes(userId)?('❤️ '+T('liked')):('🤍 '+T('like'));
   renderRating(); renderComments(); renderSelectors();
-  if(!(userState.history||[]).includes(id)){
-    if(!userState.history)userState.history=[];
-    userState.history.push(id);
-  }
+  if(!(userState.history||[]).includes(id)){if(!userState.history)userState.history=[];userState.history.push(id);}
   fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'history',uid:userId,file_id:id})});
+  fetch('/api/file/'+encodeURIComponent(id)).then(r=>r.json()).then(det=>{
+    if(det.status==='success'&&curFile&&curFile._id===id){
+      curFile.likes=det.likes||[]; curFile.views=det.views||0; curFile.ratings=det.ratings||[]; curFile.comments=det.comments||[];
+      curFile.comments_count=curFile.comments.length;
+      document.getElementById('det-likes').innerText=curFile.likes.length;
+      document.getElementById('det-views').innerText=curFile.views;
+      document.getElementById('det-cmts-cnt').innerText=curFile.comments.length;
+      document.getElementById('cmt-cnt-h').innerText=curFile.comments.length;
+      document.getElementById('btn-like').innerText=curFile.likes.includes(userId)?('❤️ '+T('liked')):('🤍 '+T('like'));
+      renderRating(); renderComments();
+    }
+  }).catch(()=>{});
 }
 function closeDetails(){
   const tb=document.getElementById('inline-tut-box'), tv=document.getElementById('det-tut-vid');
@@ -5982,32 +7267,24 @@ function selectTutorial(tid){
   curTutId=tid;
   renderTutorialLangs();
   const vid=document.getElementById('det-tut-vid'), src=document.getElementById('det-tut-src'), st=document.getElementById('tut-status');
-  st.style.display='block';
-  st.innerText='⏳ টিউটোরিয়াল ভিডিও লোড হচ্ছে...';
+  st.style.display='block'; st.innerText=T('tutLoad');
   const vUrl=`/tutorial_video?id=${encodeURIComponent(tid)}&v=${tutorialVer}`;
   src.setAttribute('src',vUrl);
   vid.oncanplay=()=>{st.style.display='none';};
   vid.onplaying=()=>{st.style.display='none';};
-  vid.onerror=()=>{st.style.display='block';st.innerText='⚠️ ভিডিও লোড হতে সময় নিচ্ছে, অথবা নিচের বাটন থেকে টেলিগ্রামে দেখুন।';};
-  vid.load();
-  vid.play().catch(()=>{});
+  vid.onerror=()=>{st.style.display='block';st.innerText=T('tutErr');};
+  vid.load(); vid.play().catch(()=>{});
 }
 function toggleInlineTutorial(){
   const box=document.getElementById('inline-tut-box'), vid=document.getElementById('det-tut-vid'), src=document.getElementById('det-tut-src'), btn=document.getElementById('tut-toggle-btn');
-  if(!hasTutorial && !tutorialsList.length){alert('⚠️ টিউটোরিয়াল ভিডিও এখনো সেট করা হয়নি!');return;}
+  if(!hasTutorial && !tutorialsList.length){alert('⚠️ Tutorial video is not set yet!');return;}
   if(box.style.display==='none'||!box.style.display){
-    box.style.display='block';
-    renderTutorialLangs();
-    if(!src.getAttribute('src')){
-      selectTutorial(curTutId||'default');
-    } else {
-      vid.play().catch(()=>{});
-    }
-    btn.innerText='🔼 Hide tutorial video';
+    box.style.display='block'; renderTutorialLangs();
+    if(!src.getAttribute('src'))selectTutorial(curTutId||'default');
+    else vid.play().catch(()=>{});
+    btn.innerText=T('tutHide');
   } else {
-    vid.pause();
-    box.style.display='none';
-    btn.innerText='❓ Need help? Watch the tutorial';
+    vid.pause(); box.style.display='none'; btn.innerText=T('tutShow');
   }
 }
 async function sendTutorialToTelegram(){
@@ -6026,23 +7303,15 @@ function pad2(v){
   if(m){return m[1].length<2?'0'+m[1]:m[1];}
   return s;
 }
-function sortNumKey(v){
-  const m=String(v||'').match(/\d+/);
-  return m?parseInt(m[0],10):999999;
-}
+function sortNumKey(v){const m=String(v||'').match(/\d+/);return m?parseInt(m[0],10):999999;}
 
 function getFileAvailLangs(f){
   if(!f)return [];
   const res=[], defL=(f.language||'').trim();
-  const pushL=(l)=>{
-    const val=(l||defL||'Default').trim();
-    if(!res.includes(val))res.push(val);
-  };
+  const pushL=(l)=>{const val=(l||defL||'Default').trim();if(!res.includes(val))res.push(val);};
   let hasAnyTag=!!defL;
   if(f.type==='series'&&f.seasons?.length){
-    f.seasons.forEach(s=>(s.episodes||[]).forEach(e=>(e.qualities||[]).forEach(q=>{
-      if(q.lang&&q.lang.trim())hasAnyTag=true;
-    })));
+    f.seasons.forEach(s=>(s.episodes||[]).forEach(e=>(e.qualities||[]).forEach(q=>{if(q.lang&&q.lang.trim())hasAnyTag=true;})));
     if(!hasAnyTag)return [];
     f.seasons.forEach(s=>(s.episodes||[]).forEach(e=>(e.qualities||[]).forEach(q=>pushL(q.lang))));
     return res;
@@ -6055,32 +7324,25 @@ function getFileAvailLangs(f){
   }
   return defL?[defL]:[];
 }
-function selectFileLang(ln){
-  curSelectedLang=ln;
-  curSeasonIdx=0;
-  renderSelectors();
-}
+function selectFileLang(ln){curSelectedLang=ln;curSeasonIdx=0;renderSelectors();}
 
 function renderSelectors(){
   const area=document.getElementById('det-selector-area');
   const availLangs=getFileAvailLangs(curFile);
   const defL=(curFile.language||'').trim()||'Default';
   let h='';
-
   if(availLangs.length>0){
     if(curSelectedLang&&!availLangs.includes(curSelectedLang))curSelectedLang=null;
-    h+=`<div class="sel-box"><div style="font-size:14px;font-weight:700;margin-bottom:4px;color:#0f172a;">🌐 ভাষা সিলেক্ট করুন (Select Language)</div>`;
+    h+=`<div class="sel-box"><div style="font-size:14px;font-weight:700;margin-bottom:4px;color:#0f172a;">${T('selLang')}</div>`;
     h+=`<div class="lang-sel-grid ${availLangs.length===1?'one':''}">`;
     availLangs.forEach(ln=>{
-      const act=(curSelectedLang===ln);
-      const safeLn=ln.replace(/'/g,"\\'");
-      h+=`<button class="lang-big-btn ${act?'active':''}" onclick="selectFileLang('${safeLn}')">🌐 ${ln} ${act?'✅':''}</button>`;
+      const act=(curSelectedLang===ln), safeLn=ln.replace(/'/g,"\\'");
+      h+=`<button class="lang-big-btn ${act?'active':''}" onclick="selectFileLang('${safeLn}')">🌐 ${trTagText(ln)} ${act?'✅':''}</button>`;
     });
     h+=`</div>`;
     if(!curSelectedLang){
-      h+=`<div style="font-size:12.5px;color:#64748b;text-align:center;padding:8px 4px;">👆 উপরের বাটনে ক্লিক করে আপনার পছন্দের ভাষা সিলেক্ট করুন, এরপর ডাউনলোড লিংক পাবেন।</div></div>`;
-      area.innerHTML=h;
-      return;
+      h+=`<div style="font-size:12.5px;color:#64748b;text-align:center;padding:8px 4px;">${T('selLangHint')}</div></div>`;
+      area.innerHTML=h; return;
     }
   } else {
     h+=`<div class="sel-box">`;
@@ -6098,39 +7360,29 @@ function renderSelectors(){
       return {...s,_eps:eps};
     }).filter(s=>s._eps.length>0);
 
-    if(!ssns.length){
-      area.innerHTML=h+`<p style="color:#64748b;font-size:13px;text-align:center;">এই ভাষায় এখনো কোনো এপিসোড অ্যাড করা হয়নি।</p></div>`;
-      return;
-    }
+    if(!ssns.length){area.innerHTML=h+`<p style="color:#64748b;font-size:13px;text-align:center;">${T('noEpLang')}</p></div>`;return;}
     if(curSeasonIdx>=ssns.length)curSeasonIdx=0;
-    const curS=ssns[curSeasonIdx];
-    const sOrig=(curS.orig_idx!==undefined)?curS.orig_idx:curSeasonIdx;
-    h+=`<div style="font-size:13.5px;font-weight:700;margin-bottom:8px;">📺 Select Season & Episode ${curSelectedLang?'('+curSelectedLang+')':''}</div><div style="display:flex;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:4px;">`;
+    const curS=ssns[curSeasonIdx], sOrig=(curS.orig_idx!==undefined)?curS.orig_idx:curSeasonIdx;
+    h+=`<div style="font-size:13.5px;font-weight:700;margin-bottom:8px;">${T('selSsn')} ${curSelectedLang?'('+trTagText(curSelectedLang)+')':''}</div><div style="display:flex;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:4px;">`;
     ssns.forEach((s,si)=>{
       const sLbl=pad2(s.season_no);
       h+=`<button class="s-tab ${si===curSeasonIdx?'active':''}" onclick="curSeasonIdx=${si};renderSelectors()">Season ${sLbl}</button>`;
     });
     h+=`</div>`;
     curS._eps.forEach((e,ei)=>{
-      const eOrig=(e.orig_idx!==undefined)?e.orig_idx:ei;
-      const eLbl=pad2(e.ep_no);
+      const eOrig=(e.orig_idx!==undefined)?e.orig_idx:ei, eLbl=pad2(e.ep_no);
       h+=`<div class="ep-card"><div style="font-size:13px;font-weight:700;margin-bottom:6px;">🎬 Episode ${eLbl}</div><div class="q-grid">`;
-      e._qs.forEach(q=>{
-        h+=`<button class="q-btn" onclick="triggerDownload('sfile_${curFile._id}_${sOrig}_${eOrig}_${q._qidx}')">⬇️ Ep ${eLbl} ${q.name}</button>`;
-      });
+      e._qs.forEach(q=>{h+=`<button class="q-btn" onclick="triggerDownload('sfile_${curFile._id}_${sOrig}_${eOrig}_${q._qidx}')">⬇️ Ep ${eLbl} ${q.name}</button>`;});
       h+=`</div></div>`;
     });
     area.innerHTML=h+`</div>`;
   } else if(curFile.qualities?.length){
     const qs=curFile.qualities.map((q,qi)=>({...q,_qidx:(q.orig_idx!==undefined?q.orig_idx:qi)})).filter(matchQ);
-    if(!qs.length){
-      area.innerHTML=h+`<p style="color:#64748b;font-size:13px;text-align:center;">এই ভাষায় এখনো কোনো কোয়ালিটি অ্যাড করা হয়নি।</p></div>`;
-      return;
-    }
-    h+=`<div style="font-size:13.5px;font-weight:700;">🎞 Select Quality ${curSelectedLang?'('+curSelectedLang+')':''}</div><div class="q-grid">`+qs.map(q=>`<button class="q-btn" onclick="triggerDownload('mfile_${curFile._id}_${q._qidx}')">⬇️ Download ${q.name}</button>`).join('')+`</div></div>`;
+    if(!qs.length){area.innerHTML=h+`<p style="color:#64748b;font-size:13px;text-align:center;">${T('noQLang')}</p></div>`;return;}
+    h+=`<div style="font-size:13.5px;font-weight:700;">${T('selQual')} ${curSelectedLang?'('+trTagText(curSelectedLang)+')':''}</div><div class="q-grid">`+qs.map(q=>`<button class="q-btn" onclick="triggerDownload('mfile_${curFile._id}_${q._qidx}')">⬇️ ${T('dl')} ${q.name}</button>`).join('')+`</div></div>`;
     area.innerHTML=h;
   } else {
-    area.innerHTML=h+`<button class="btn-p" onclick="triggerDownload('file_${curFile._id}')">⬇️ Download Movie ${curSelectedLang?'('+curSelectedLang+')':''}</button></div>`;
+    area.innerHTML=h+`<button class="btn-p" onclick="triggerDownload('file_${curFile._id}')">${T('dlMov')} ${curSelectedLang?'('+trTagText(curSelectedLang)+')':''}</button></div>`;
   }
 }
 function scrollToDownload(){document.getElementById('det-selector-area')?.scrollIntoView({behavior:'smooth'});}
@@ -6146,25 +7398,21 @@ function isFileLocallyUnlocked(btnKey){
 let pendingUnlockData=null, curAdToken=null, activeAdIv=null, activeAdCleanupList=[], activeAdCancelCb=null;
 
 function closeInAppAdBrowser(){
-  const box=document.getElementById('inapp-ad-ov');
-  const fr=document.getElementById('inapp-ad-frame');
-  const ld=document.getElementById('inapp-ad-loader');
+  const box=document.getElementById('inapp-ad-ov'), fr=document.getElementById('inapp-ad-frame'), ld=document.getElementById('inapp-ad-loader');
   if(box)box.style.display='none';
   if(fr){fr.onload=null;fr.src='about:blank';}
   if(ld)ld.style.display='flex';
 }
 function cleanupAdWatchers(){
   if(activeAdIv){clearInterval(activeAdIv);activeAdIv=null;}
-  while(activeAdCleanupList.length){
-    try{activeAdCleanupList.pop()();}catch(e){}
-  }
+  while(activeAdCleanupList.length){try{activeAdCleanupList.pop()();}catch(e){}}
   closeInAppAdBrowser();
 }
 function cancelActiveAd(reasonMsg){
   cleanupAdWatchers();
   curAdToken=null;
   document.getElementById('ad-modal').style.display='none';
-  if(reasonMsg)alert(reasonMsg);
+  alert(reasonMsg||T('adCancel'));
   const cb=activeAdCancelCb; activeAdCancelCb=null;
   if(cb)cb();
 }
@@ -6180,22 +7428,15 @@ async function startServerAdToken(kind,target,mode){
 function renderUnlockStepModal(){
   if(!pendingUnlockData)return;
   const {currentStep,totalSteps,waitT,adLinks,zList,coinPrice}=pendingUnlockData;
-  document.getElementById('unlock-step-badge').innerText=`Step ${currentStep} / ${totalSteps}`;
+  document.getElementById('unlock-step-badge').innerText=`${T('step')} ${currentStep} / ${totalSteps}`;
   const randZone=zList.length?zList[Math.floor(Math.random()*zList.length)]:null;
   const randLink=adLinks.length?adLinks[Math.floor(Math.random()*adLinks.length)]:null;
-  pendingUnlockData.curZone=randZone;
-  pendingUnlockData.curLink=randLink;
+  pendingUnlockData.curZone=randZone; pendingUnlockData.curLink=randLink;
 
-  let h=`<button class="unlock-opt" style="background:linear-gradient(90deg,#f59e0b,#d97706);" onclick="unlockWithCoin()"><span>🪙 কয়েন দিয়ে সরাসরি আনলক (${coinPrice} Coins)</span><span>আপনার: ${userState.balance||0}</span></button>`;
-  if(randZone){
-    h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#6c5ce7,#4f46e5);" onclick="unlockWithMonetag('${randZone}')"><span>📺 Monetag Ad (Step ${currentStep}/${totalSteps})</span><span>Verify ⚡</span></button>`;
-  }
-  if(randLink){
-    h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#ff512f,#dd2476);" onclick="unlockWithAdsterra()"><span>🔗 Direct Link Ad (Step ${currentStep}/${totalSteps})</span><span>${waitT}s ⏳</span></button>`;
-  }
-  if(!randZone&&!randLink){
-    h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#10b981,#059669);" onclick="directStepWait()"><span>⚡ Verify &amp; Continue (Step ${currentStep}/${totalSteps})</span><span>${waitT}s ⏳</span></button>`;
-  }
+  let h=`<button class="unlock-opt" style="background:linear-gradient(90deg,#f59e0b,#d97706);" onclick="unlockWithCoin()"><span>🪙 ${coinPrice} ${T('coins')}</span><span>${userState.balance||0}</span></button>`;
+  if(randZone)h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#6c5ce7,#4f46e5);" onclick="unlockWithMonetag('${randZone}')"><span>📺 Monetag Ad (${T('step')} ${currentStep}/${totalSteps})</span><span>Verify ⚡</span></button>`;
+  if(randLink)h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#ff512f,#dd2476);" onclick="unlockWithAdsterra()"><span>🔗 Direct Link Ad (${T('step')} ${currentStep}/${totalSteps})</span><span>${waitT}s ⏳</span></button>`;
+  if(!randZone&&!randLink)h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#10b981,#059669);" onclick="directStepWait()"><span>⚡ Verify &amp; Continue (${T('step')} ${currentStep}/${totalSteps})</span><span>${waitT}s ⏳</span></button>`;
   document.getElementById('unlock-options-area').innerHTML=h;
   document.getElementById('unlock-modal').style.display='flex';
 }
@@ -6203,42 +7444,26 @@ function renderUnlockStepModal(){
 function triggerDownload(sp){
   const dl=`https://t.me/${botUsername}?start=${sp}`;
   if(isFileLocallyUnlocked(sp)){openTgLink(dl);return;}
-  const adLinks=adConfig.ad_links||[];
-  const zList=adConfig.zone_ids||zoneIds||[];
+  const adLinks=adConfig.ad_links||[], zList=adConfig.zone_ids||zoneIds||[];
   const needsAd=curFile.is_premium||(adConfig.ads_on&&(adLinks.length>0||zList.length>0));
   if(!needsAd){openTgLink(dl);return;}
-
   const waitList=adConfig.wait_times||[5];
   const waitT=curFile.is_premium?(adConfig.prem_wait_time||10):(waitList[Math.floor(Math.random()*waitList.length)]||5);
   const totalSteps=Math.max(1,curFile.is_premium?(adConfig.prstep||1):(adConfig.regstep||1));
   const coinPrice=adConfig.coin_price||50;
-
   pendingUnlockData={sp,dl,totalSteps,currentStep:1,waitT,adLinks,zList,coinPrice,fileId:sp};
   renderUnlockStepModal();
 }
 
 async function completeUnlockStep(method){
   if(!pendingUnlockData)return;
-  if(pendingUnlockData.currentStep<pendingUnlockData.totalSteps){
-    pendingUnlockData.currentStep++;
-    renderUnlockStepModal();
-    return;
-  }
-  const {dl,sp}=pendingUnlockData;
-  const tok=curAdToken; curAdToken=null;
+  if(pendingUnlockData.currentStep<pendingUnlockData.totalSteps){pendingUnlockData.currentStep++;renderUnlockStepModal();return;}
+  const {dl,sp}=pendingUnlockData, tok=curAdToken; curAdToken=null;
   const r=await fetch('/api/unlock_file',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,file_id:sp,method,ad_token:tok})});
   const d=await r.json();
-  if(d.status!=='success'){
-    alert(d.msg||'❌ আনলক ব্যর্থ হয়েছে! আবার অ্যাড দেখুন।');
-    renderUnlockStepModal();
-    return;
-  }
-  pendingUnlockData=null;
-  document.getElementById('unlock-modal').style.display='none';
-  if(d.expiry&&adConfig.relock_sec!==0){
-    if(!userState.unlocked_files)userState.unlocked_files={};
-    userState.unlocked_files[sp]=d.expiry;
-  }
+  if(d.status!=='success'){alert(d.msg||'❌ Verification failed!');renderUnlockStepModal();return;}
+  pendingUnlockData=null; document.getElementById('unlock-modal').style.display='none';
+  if(d.expiry&&adConfig.relock_sec!==0){if(!userState.unlocked_files)userState.unlocked_files={};userState.unlocked_files[sp]=d.expiry;}
   openTgLink(dl);
 }
 
@@ -6248,14 +7473,8 @@ async function unlockWithCoin(){
   const r2=await fetch('/api/unlock_file',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,file_id:sp,method:'coin'})});
   const d2=await r2.json();
   if(d2.status==='success'){
-    if(d2.expiry&&adConfig.relock_sec!==0){
-      if(!userState.unlocked_files)userState.unlocked_files={};
-      userState.unlocked_files[sp]=d2.expiry;
-    }
-    pendingUnlockData=null;
-    document.getElementById('unlock-modal').style.display='none';
-    loadUser();
-    openTgLink(dl);
+    if(d2.expiry&&adConfig.relock_sec!==0){if(!userState.unlocked_files)userState.unlocked_files={};userState.unlocked_files[sp]=d2.expiry;}
+    pendingUnlockData=null; document.getElementById('unlock-modal').style.display='none'; loadUser(); openTgLink(dl);
   } else alert(d2.msg);
 }
 
@@ -6263,37 +7482,22 @@ async function unlockWithMonetag(zid){
   if(!pendingUnlockData)return;
   document.getElementById('unlock-modal').style.display='none';
   await startServerAdToken('file',pendingUnlockData.sp,'monetag');
-  const mWait=Number(adConfig.monetag_wait||0);
-  const t0=Date.now();
-  const ok=await ensureZoneSdk(zid);
+  const mWait=Number(adConfig.monetag_wait||0), t0=Date.now(), ok=await ensureZoneSdk(zid);
   if(ok&&typeof window['show_'+zid]==='function'){
     try{
       await window['show_'+zid]();
       const el=(Date.now()-t0)/1000;
-      if(adConfig.strict_ad && mWait>0 && el<mWait){
-        curAdToken=null;
-        alert(`❌ অ্যাড শেষ হওয়ার আগেই ব্যাক করেছেন (${Math.floor(el)}s)! অন্তত ${mWait}s অ্যাড দেখুন।`);
-        if(pendingUnlockData)renderUnlockStepModal();
-        return;
-      }
-      await completeUnlockStep('monetag');
-      return;
-    }catch(e){
-      curAdToken=null;
-      alert('❌ অ্যাড সম্পূর্ণ না করেই ব্যাক করেছেন! আবার অ্যাড দেখুন।');
-      if(pendingUnlockData)renderUnlockStepModal();
-      return;
-    }
+      if(adConfig.strict_ad && mWait>0 && el<mWait){curAdToken=null;alert(`❌ Too fast (${Math.floor(el)}s)! Wait ${mWait}s.`);if(pendingUnlockData)renderUnlockStepModal();return;}
+      await completeUnlockStep('monetag'); return;
+    }catch(e){curAdToken=null;alert('❌ Ad not completed!');if(pendingUnlockData)renderUnlockStepModal();return;}
   }
-  curAdToken=null;
-  alert('⚠️ Monetag অ্যাড লোড হয়নি, অন্য মাধ্যম (Direct Link) দিয়ে চেষ্টা করুন।');
+  curAdToken=null; alert('⚠️ Monetag ad failed to load, try Direct Link.');
   if(pendingUnlockData)renderUnlockStepModal();
 }
 
 function unlockWithAdsterra(){
   if(!pendingUnlockData)return;
-  const link=pendingUnlockData.curLink;
-  const wt=pendingUnlockData.waitT||5;
+  const link=pendingUnlockData.curLink, wt=pendingUnlockData.waitT||5;
   document.getElementById('unlock-modal').style.display='none';
   runAdTimer(link,wt,async()=>{await completeUnlockStep('adsterra');},()=>{if(pendingUnlockData)renderUnlockStepModal();},{kind:'file',target:pendingUnlockData.sp});
 }
@@ -6308,24 +7512,11 @@ async function directStepWait(){
 function runAdTimer(link,sec,onDone,onCancel,adMeta){
   cleanupAdWatchers();
   activeAdCancelCb=onCancel||null;
-  const ov=document.getElementById('ad-modal'),
-        tm=document.getElementById('ad-timer'),
-        st=document.getElementById('ad-status-msg'),
-        retryBtn=document.getElementById('ad-retry-btn'),
-        btn=document.getElementById('ad-action-btn'),
-        inappOv=document.getElementById('inapp-ad-ov'),
-        inappBack=document.getElementById('inapp-ad-back'),
-        inappBadge=document.getElementById('inapp-ad-badge'),
-        inappLoader=document.getElementById('inapp-ad-loader'),
-        inappFrame=document.getElementById('inapp-ad-frame');
+  const ov=document.getElementById('ad-modal'), tm=document.getElementById('ad-timer'), st=document.getElementById('ad-status-msg'), retryBtn=document.getElementById('ad-retry-btn'), btn=document.getElementById('ad-action-btn'),
+        inappOv=document.getElementById('inapp-ad-ov'), inappBack=document.getElementById('inapp-ad-back'), inappBadge=document.getElementById('inapp-ad-badge'), inappLoader=document.getElementById('inapp-ad-loader'), inappFrame=document.getElementById('inapp-ad-frame');
 
-  ov.style.display='flex';
-  btn.style.display='none';
-  retryBtn.style.display='none';
-  st.style.color='#64748b';
-  st.innerText='সময় শেষ না হওয়া পর্যন্ত ব্যাক করবেন না, নইলে কোনো কয়েন/ভিডিও পাবেন না।';
-  tm.style.color='#e11d48';
-  tm.innerText=sec;
+  ov.style.display='flex'; btn.style.display='none'; retryBtn.style.display='none';
+  st.style.color='#64748b'; st.innerText=T('adMsg'); tm.style.color='#e11d48'; tm.innerText=sec;
 
   const startTs=Date.now();
   let leftPage=false, leftAt=0, paused=false, completed=false;
@@ -6333,66 +7524,36 @@ function runAdTimer(link,sec,onDone,onCancel,adMeta){
 
   function finishTimer(){
     if(completed||paused)return;
-    completed=true;
-    cleanupAdWatchers();
-    tm.style.color='#059669';
-    tm.innerText='0';
-    st.style.color='#059669';
-    st.innerText='✅ অ্যাড ভেরিফিকেশন সম্পন্ন হয়েছে! নিচের বাটনে ক্লিক করুন।';
-    retryBtn.style.display='none';
-    btn.style.display='block';
+    completed=true; cleanupAdWatchers();
+    tm.style.color='#059669'; tm.innerText='0'; st.style.color='#059669'; st.innerText='✅ Verified!';
+    retryBtn.style.display='none'; btn.style.display='block';
     btn.onclick=async()=>{
       btn.disabled=true;
       const tokRes=await tokenPromise;
       if(tokRes&&tokRes.token)curAdToken=tokRes.token;
-      btn.disabled=false;
-      ov.style.display='none';
-      activeAdCancelCb=null;
-      onDone();
+      btn.disabled=false; ov.style.display='none'; activeAdCancelCb=null; onDone();
     };
   }
-
   function pauseEarly(msg){
     if(paused||completed)return;
-    paused=true;
-    cleanupAdWatchers();
-    curAdToken=null;
+    paused=true; cleanupAdWatchers(); curAdToken=null;
     const rem=Math.max(1,Math.ceil(sec-((Date.now()-startTs)/1000)));
-    tm.style.color='#f59e0b';
-    tm.innerText=rem+'s ⏸️';
-    st.style.color='#dc2626';
-    st.innerText=msg||'⏸️ অ্যাডের সময় শেষ হওয়ার আগেই ফিরে এসেছেন! টাইমার পজ হয়েছে। নিচের বাটনে ক্লিক করে পুনরায় অ্যাড দেখুন।';
-    btn.style.display='none';
-    retryBtn.style.display='block';
-    retryBtn.onclick=()=>{
-      runAdTimer(link,sec,onDone,onCancel,adMeta);
-    };
+    tm.style.color='#f59e0b'; tm.innerText=rem+'s ⏸️'; st.style.color='#dc2626'; st.innerText=msg||T('adCancel');
+    btn.style.display='none'; retryBtn.style.display='block';
+    retryBtn.onclick=()=>{runAdTimer(link,sec,onDone,onCancel,adMeta);};
   }
-
   function handleEarlyBack(){
     if(paused||completed)return;
     const el=(Date.now()-startTs)/1000;
-    if(el<sec-0.5){
-      if(adConfig.strict_ad){
-        pauseEarly();
-      } else {
-        closeInAppAdBrowser();
-      }
-    } else {
-      finishTimer();
-    }
+    if(el<sec-0.5){if(adConfig.strict_ad)pauseEarly();else closeInAppAdBrowser();}
+    else finishTimer();
   }
-
   function checkReturnNow(){
     if(!leftPage||paused||completed||document.hidden)return;
     if(tg && tg.isActive===false)return;
     if((Date.now()-leftAt)<120)return;
     const el=(Date.now()-startTs)/1000;
-    if(el<sec-0.5){
-      pauseEarly();
-    } else {
-      finishTimer();
-    }
+    if(el<sec-0.5)pauseEarly(); else finishTimer();
   }
 
   if(link){
@@ -6401,82 +7562,50 @@ function runAdTimer(link,sec,onDone,onCancel,adMeta){
     inappLoader.style.display='flex';
     inappFrame.onload=()=>{inappLoader.style.display='none';};
     const ldTimer=setTimeout(()=>{inappLoader.style.display='none';},2000);
-    inappFrame.src=link;
-    inappOv.style.display='flex';
-    inappBack.onclick=handleEarlyBack;
+    inappFrame.src=link; inappOv.style.display='flex'; inappBack.onclick=handleEarlyBack;
     activeAdCleanupList.push(()=>{clearTimeout(ldTimer);inappBack.onclick=null;});
-
     if(tg?.BackButton){
-      try{
-        tg.BackButton.show();
-        tg.BackButton.onClick(handleEarlyBack);
-        activeAdCleanupList.push(()=>{try{tg.BackButton.offClick(handleEarlyBack);tg.BackButton.hide();}catch(e){}});
-      }catch(e){}
+      try{tg.BackButton.show();tg.BackButton.onClick(handleEarlyBack);activeAdCleanupList.push(()=>{try{tg.BackButton.offClick(handleEarlyBack);tg.BackButton.hide();}catch(e){}});}catch(e){}
     } else {
-      try{
-        history.pushState({inappAd:1},'');
-        const onPop=()=>{handleEarlyBack();};
-        window.addEventListener('popstate',onPop);
-        activeAdCleanupList.push(()=>window.removeEventListener('popstate',onPop));
-      }catch(e){}
+      try{history.pushState({inappAd:1},'');const onPop=()=>{handleEarlyBack();};window.addEventListener('popstate',onPop);activeAdCleanupList.push(()=>window.removeEventListener('popstate',onPop));}catch(e){}
     }
   }
-
   if(adConfig.strict_ad && link){
-    const markLeft=()=>{
-      if(!leftPage){leftPage=true;leftAt=Date.now();}
-    };
+    const markLeft=()=>{if(!leftPage){leftPage=true;leftAt=Date.now();}};
     const onVis=()=>{if(document.hidden)markLeft();else checkReturnNow();};
-
     document.addEventListener('visibilitychange',onVis);
     window.addEventListener('pagehide',markLeft);
     window.addEventListener('pageshow',checkReturnNow);
-    activeAdCleanupList.push(
-      ()=>document.removeEventListener('visibilitychange',onVis),
-      ()=>window.removeEventListener('pagehide',markLeft),
-      ()=>window.removeEventListener('pageshow',checkReturnNow)
-    );
+    activeAdCleanupList.push(()=>document.removeEventListener('visibilitychange',onVis),()=>window.removeEventListener('pagehide',markLeft),()=>window.removeEventListener('pageshow',checkReturnNow));
     if(tg?.onEvent && tg?.offEvent){
-      tg.onEvent('deactivated',markLeft);
-      tg.onEvent('activated',checkReturnNow);
-      activeAdCleanupList.push(
-        ()=>{try{tg.offEvent('deactivated',markLeft);}catch(e){}},
-        ()=>{try{tg.offEvent('activated',checkReturnNow);}catch(e){}}
-      );
+      tg.onEvent('deactivated',markLeft); tg.onEvent('activated',checkReturnNow);
+      activeAdCleanupList.push(()=>{try{tg.offEvent('deactivated',markLeft);}catch(e){}},()=>{try{tg.offEvent('activated',checkReturnNow);}catch(e){}});
     }
   }
-
   activeAdIv=setInterval(()=>{
     if(paused||completed)return;
     if(adConfig.strict_ad && link){
       const away=document.hidden || (tg && tg.isActive===false);
-      if(away){
-        if(!leftPage){leftPage=true;leftAt=Date.now();}
-      } else if(leftPage){
-        checkReturnNow();
-        if(paused||completed)return;
-      }
+      if(away){if(!leftPage){leftPage=true;leftAt=Date.now();}}
+      else if(leftPage){checkReturnNow();if(paused||completed)return;}
     }
-    const el=(Date.now()-startTs)/1000;
-    const rem=Math.max(0,Math.ceil(sec-el));
-    tm.innerText=rem;
-    if(link)inappBadge.innerText=rem>0?('⏳ '+rem+'s'):'✅ 0s';
-    if(el>=sec){
-      finishTimer();
-    }
+    const el=(Date.now()-startTs)/1000, rem=Math.max(0,Math.ceil(sec-el));
+    tm.innerText=rem; if(link)inappBadge.innerText=rem>0?('⏳ '+rem+'s'):'✅ 0s';
+    if(el>=sec)finishTimer();
   },200);
 }
-function likeCurrent(){if(!curFile.likes)curFile.likes=[];if(!curFile.likes.includes(userId)){curFile.likes.push(userId);document.getElementById('det-likes').innerText=curFile.likes.length;document.getElementById('btn-like').innerText='❤️ Liked';fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'like',uid:userId,file_id:curFile._id})});}}
+
+function likeCurrent(){if(!curFile.likes)curFile.likes=[];if(!curFile.likes.includes(userId)){curFile.likes.push(userId);document.getElementById('det-likes').innerText=curFile.likes.length;document.getElementById('btn-like').innerText='❤️ '+T('liked');fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'like',uid:userId,file_id:curFile._id})});}}
 async function saveCurrent(){
   const fid=curFile._id;
   if(!userState.favorites)userState.favorites=[];
   const wasSaved=userState.favorites.includes(fid);
-  if(wasSaved){userState.favorites=userState.favorites.filter(x=>x!==fid);document.getElementById('btn-save').innerText='🔖 Save';}
-  else{userState.favorites.push(fid);document.getElementById('btn-save').innerText='✅ Saved';}
+  if(wasSaved){userState.favorites=userState.favorites.filter(x=>x!==fid);document.getElementById('btn-save').innerText='🔖 '+T('save');}
+  else{userState.favorites.push(fid);document.getElementById('btn-save').innerText='✅ '+T('saved');}
   renderFavs();
   const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'favorite',uid:userId,file_id:fid})});
   const d=await r.json();
-  document.getElementById('btn-save').innerText=d.saved?'✅ Saved':'🔖 Save';
+  document.getElementById('btn-save').innerText=d.saved?('✅ '+T('saved')):('🔖 '+T('save'));
   loadUser();
 }
 function shareCurrent(){
@@ -6486,21 +7615,47 @@ function shareCurrent(){
 }
 function renderRating(){const rs=curFile.ratings||[],avg=rs.length?(rs.reduce((a,b)=>a+b.stars,0)/rs.length).toFixed(1):'0.0';document.getElementById('rate-avg').innerText=`⭐ ${avg} (${rs.length})`;const my=(rs.find(r=>r.uid===userId)||{}).stars||0;document.getElementById('star-row').innerHTML=[1,2,3,4,5].map(n=>`<button class="star-b ${n<=my?'lit':''}" onclick="rateVideo(${n})">★</button>`).join('');}
 async function rateVideo(stars){await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'rate',uid:userId,file_id:curFile._id,stars})});if(!curFile.ratings)curFile.ratings=[];curFile.ratings=curFile.ratings.filter(x=>x.uid!==userId);curFile.ratings.push({uid:userId,stars});renderRating();}
-function renderComments(){const cs=curFile.comments||[];document.getElementById('det-cmt-list').innerHTML=cs.map(c=>`<div style="padding:8px 0;border-bottom:1px solid #f1f5f9;font-size:13.5px;"><b>User ${c.uid}</b> <small style="color:#94a3b8;">${c.time}</small><br>${c.text}</div>`).join('')||"<p style='color:#94a3b8;font-size:13px;'>No comments yet.</p>";}
-async function sendComment(){const i=document.getElementById('cmt-inp'),t=i.value.trim();if(!t||!curFile)return;i.value='';const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'comment',uid:userId,file_id:curFile._id,text:t})});const d=await r.json();if(!curFile.comments)curFile.comments=[];curFile.comments.push(d.comment);document.getElementById('det-cmts-cnt').innerText=curFile.comments.length;document.getElementById('cmt-cnt-h').innerText=curFile.comments.length;renderComments();}
+
+function renderComments(){
+  const cs=curFile.comments||[];
+  document.getElementById('det-cmt-list').innerHTML=cs.map(c=>{
+    const fn=(c.full_name||('User '+c.uid)).replace(/</g,'&lt;');
+    const av=c.photo_url||`/api/avatar/${c.uid}?n=${encodeURIComponent(fn.slice(0,8))}`;
+    const fb=`/api/avatar/${c.uid}?n=${encodeURIComponent(fn.slice(0,8))}`;
+    const txt=String(c.text||'').replace(/</g,'&lt;');
+    return `<div class="cmt-row">
+      <img class="cmt-av" src="${av}" onerror="this.onerror=null;this.src='${fb}'" alt="U">
+      <div style="flex:1;min-width:0;">
+        <div style="font-size:12.5px;display:flex;flex-wrap:wrap;align-items:center;gap:4px;">
+          <b>${fn}</b>
+          <span class="cmt-uid">ID: ${c.uid}</span>
+          <small style="color:#94a3b8;font-size:10.5px;">${c.time||''}</small>
+        </div>
+        <div style="font-size:13.5px;color:#1e293b;margin-top:2px;word-break:break-word;">${txt}</div>
+      </div>
+    </div>`;
+  }).join('')||`<p style='color:#94a3b8;font-size:13px;'>${T('noCmts')}</p>`;
+}
+async function sendComment(){
+  const i=document.getElementById('cmt-inp'), t=i.value.trim();
+  if(!t||!curFile)return;
+  i.value='';
+  const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'comment',uid:userId,full_name:userFullName,photo_url:userPhotoUrl,file_id:curFile._id,text:t})});
+  const d=await r.json();
+  if(!curFile.comments)curFile.comments=[];
+  if(d.comment)curFile.comments.push(d.comment);
+  curFile.comments_count=curFile.comments.length;
+  document.getElementById('det-cmts-cnt').innerText=curFile.comments.length;
+  document.getElementById('cmt-cnt-h').innerText=curFile.comments.length;
+  renderComments();
+}
 
 function switchTab(id,el,tp){
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
   document.getElementById('page-'+id).classList.add('active');
   document.querySelectorAll('.nav-i').forEach(n=>n.classList.remove('active'));
   if(el)el.classList.add('active');
-  if(id==='home'){
-    activeType=tp||'all';
-    feedLimit=15;
-    renderTopSlider();
-    renderFeed();
-    window.scrollTo({top:0,behavior:'smooth'});
-  }
+  if(id==='home'){activeType=tp||'all';feedLimit=10;renderTopSlider();renderFeed();window.scrollTo({top:0,behavior:'smooth'});}
   if(id==='favorite')renderFavs();
   if(id==='profile'){loadUser();loadEarn();}
   if(id==='tools')renderTools();
@@ -6533,38 +7688,38 @@ function renderTools(){
   const q=(document.getElementById('tool-search').value||'').toLowerCase(), secs=[...new Set(TOOLS.map(t=>t.sec))]; let h='';
   secs.forEach(s=>{
     const its=TOOLS.filter(t=>t.sec===s&&(!q||t.name.toLowerCase().includes(q)||t.desc.toLowerCase().includes(q))); if(!its.length)return;
-    h+=`<div class="sec-head"><span>${s}</span></div><div class="t-grid">`+its.map(t=>`<div class="t-card" onclick="openTool('${t.id}')"><div class="t-blob" style="background:${t.bl};"></div>${t.n?'<span class="t-new">NEW</span>':''}<div class="t-ico" style="background:${t.bg};">${t.ico}</div><div class="t-name">${t.name}</div><div class="t-desc">${t.desc}</div></div>`).join('')+`</div>`;
+    h+=`<div class="sec-head"><span>${trPostText(s)}</span></div><div class="t-grid">`+its.map(t=>`<div class="t-card" onclick="openTool('${t.id}')"><div class="t-blob" style="background:${t.bl};"></div>${t.n?'<span class="t-new">NEW</span>':''}<div class="t-ico" style="background:${t.bg};">${t.ico}</div><div class="t-name">${trPostText(t.name)}</div><div class="t-desc">${trPostText(t.desc)}</div></div>`).join('')+`</div>`;
   });
   document.getElementById('tools-container').innerHTML=h;
 }
 
 let tasbihCnt=0;
 function openTool(id){
-  const t=TOOLS.find(x=>x.id===id); document.getElementById('tool-m-title').innerText=t.ico+' '+t.name;
+  const t=TOOLS.find(x=>x.id===id); document.getElementById('tool-m-title').innerText=t.ico+' '+trPostText(t.name);
   const b=document.getElementById('tool-m-body'); document.getElementById('tool-modal').style.display='flex';
   const ui={
-    age:`<span class="tool-lbl">জন্মতারিখ (যেমন: 2002-05-15)</span><input type="date" id="ti1" class="s-input" value="2002-05-15"><br><br><button class="btn-p" onclick="calcAge()">Calculate</button><div id="tr" class="tool-res"></div>`,
-    bmi:`<span class="tool-lbl">ওজন কেজিতে (যেমন: 65)</span><input type="number" id="ti1" class="s-input" placeholder="যেমন: 65"><span class="tool-lbl">উচ্চতা সেমি-তে (যেমন: 170)</span><input type="number" id="ti2" class="s-input" placeholder="যেমন: 170"><br><br><button class="btn-p" onclick="calcBMI()">Calculate BMI</button><div id="tr" class="tool-res"></div>`,
-    curr:`<span class="tool-lbl">পরিমাণ (যেমন: 100)</span><input type="number" id="ti1" class="s-input" value="100" placeholder="যেমন: 100"><span class="tool-lbl">From</span><select id="ti2" class="s-input"><option>USD</option><option>BDT</option><option>SAR</option><option>AED</option><option>INR</option><option>EUR</option><option>GBP</option><option>MYR</option></select><span class="tool-lbl">To</span><select id="ti3" class="s-input"><option>BDT</option><option>USD</option><option>SAR</option><option>AED</option><option>INR</option><option>EUR</option></select><br><br><button class="btn-p" onclick="calcCurr()">Convert</button><div id="tr" class="tool-res"></div>`,
-    love:`<span class="tool-lbl">আপনার নাম (যেমন: Rahim)</span><input id="ti1" class="s-input" placeholder="যেমন: Rahim"><span class="tool-lbl">পার্টনারের নাম (যেমন: Karim)</span><input id="ti2" class="s-input" placeholder="যেমন: Karim"><br><br><button class="btn-p" onclick="calcLove()">Check Match 💘</button><div id="tr" class="tool-res"></div>`,
-    pass:`<span class="tool-lbl">পাসওয়ার্ড দৈর্ঘ্য (যেমন: 12)</span><input type="number" id="ti1" class="s-input" value="12" placeholder="যেমন: 12" min="6" max="32"><br><br><button class="btn-p" onclick="genPass()">Generate</button><div id="tr" class="tool-res"></div>`,
-    blood:`<span class="tool-lbl">ব্লাড গ্রুপ সিলেক্ট করুন (যেমন: O+)</span><select id="ti1" class="s-input" onchange="showBlood()"><option value="O+">O+</option><option value="O-">O-</option><option value="A+">A+</option><option value="A-">A-</option><option value="B+">B+</option><option value="B-">B-</option><option value="AB+">AB+</option><option value="AB-">AB-</option></select><div id="tr" class="tool-res"></div>`,
-    qr:`<span class="tool-lbl">যেকোনো লিংক বা লেখা (যেমন: https://t.me/${botUsername})</span><input id="ti1" class="s-input" placeholder="যেমন: https://google.com"><br><br><button class="btn-p" onclick="genQR()">Generate QR</button><div id="tr" class="tool-res" style="text-align:center;"></div>`,
-    rand:`<span class="tool-lbl">কমা দিয়ে অপশন লিখুন (যেমন: Apple, Mango, Banana)</span><textarea id="ti1" class="s-input" rows="3" placeholder="যেমন: Ali, Karim, Rahim"></textarea><br><br><button class="btn-p" onclick="pickRand()">Pick Random</button><div id="tr" class="tool-res"></div>`,
-    style:`<span class="tool-lbl">ইংরেজি লেখা লিখুন (যেমন: Moviee Link)</span><input id="ti1" class="s-input" placeholder="যেমন: Moviee Link" onkeyup="genStyle()"><div id="tr" class="tool-res"></div>`,
+    age:`<span class="tool-lbl">Date of Birth</span><input type="date" id="ti1" class="s-input" value="2002-05-15"><br><br><button class="btn-p" onclick="calcAge()">Calculate</button><div id="tr" class="tool-res"></div>`,
+    bmi:`<span class="tool-lbl">Weight (kg)</span><input type="number" id="ti1" class="s-input" placeholder="65"><span class="tool-lbl">Height (cm)</span><input type="number" id="ti2" class="s-input" placeholder="170"><br><br><button class="btn-p" onclick="calcBMI()">Calculate BMI</button><div id="tr" class="tool-res"></div>`,
+    curr:`<span class="tool-lbl">Amount</span><input type="number" id="ti1" class="s-input" value="100"><span class="tool-lbl">From</span><select id="ti2" class="s-input"><option>USD</option><option>BDT</option><option>SAR</option><option>AED</option><option>INR</option><option>EUR</option><option>GBP</option><option>MYR</option></select><span class="tool-lbl">To</span><select id="ti3" class="s-input"><option>BDT</option><option>USD</option><option>SAR</option><option>AED</option><option>INR</option><option>EUR</option></select><br><br><button class="btn-p" onclick="calcCurr()">Convert</button><div id="tr" class="tool-res"></div>`,
+    love:`<span class="tool-lbl">Your Name</span><input id="ti1" class="s-input" placeholder="Rahim"><span class="tool-lbl">Partner Name</span><input id="ti2" class="s-input" placeholder="Karim"><br><br><button class="btn-p" onclick="calcLove()">Check Match 💘</button><div id="tr" class="tool-res"></div>`,
+    pass:`<span class="tool-lbl">Length</span><input type="number" id="ti1" class="s-input" value="12" min="6" max="32"><br><br><button class="btn-p" onclick="genPass()">Generate</button><div id="tr" class="tool-res"></div>`,
+    blood:`<span class="tool-lbl">Blood Group</span><select id="ti1" class="s-input" onchange="showBlood()"><option value="O+">O+</option><option value="O-">O-</option><option value="A+">A+</option><option value="A-">A-</option><option value="B+">B+</option><option value="B-">B-</option><option value="AB+">AB+</option><option value="AB-">AB-</option></select><div id="tr" class="tool-res"></div>`,
+    qr:`<span class="tool-lbl">Link or Text</span><input id="ti1" class="s-input" placeholder="https://google.com"><br><br><button class="btn-p" onclick="genQR()">Generate QR</button><div id="tr" class="tool-res" style="text-align:center;"></div>`,
+    rand:`<span class="tool-lbl">Comma separated items</span><textarea id="ti1" class="s-input" rows="3" placeholder="Ali, Karim, Rahim"></textarea><br><br><button class="btn-p" onclick="pickRand()">Pick Random</button><div id="tr" class="tool-res"></div>`,
+    style:`<span class="tool-lbl">English Text</span><input id="ti1" class="s-input" placeholder="Moviee Link" onkeyup="genStyle()"><div id="tr" class="tool-res"></div>`,
     tasbih:`<h1 id="tcnt" style="font-size:48px;color:#10b981;margin:8px 0;">${tasbihCnt}</h1><button class="btn-p" onclick="tasbihCnt++;document.getElementById('tcnt').innerText=tasbihCnt">Count (+1)</button><br><br><button class="btn-p" style="background:#64748b;" onclick="tasbihCnt=0;document.getElementById('tcnt').innerText=0">Reset</button>`,
     tz:`<div id="tr" class="tool-res"></div>`,
-    unit:`<span class="tool-lbl">সংখ্যা দিন (যেমন: 5)</span><input type="number" id="ti1" class="s-input" value="5" placeholder="যেমন: 5"><span class="tool-lbl">রূপান্তর</span><select id="ti2" class="s-input"><option value="km_m">KM ➔ Meter</option><option value="kg_g">KG ➔ Gram</option><option value="kg_lb">KG ➔ Pound</option><option value="c_f">°C ➔ °F</option><option value="f_c">°F ➔ °C</option></select><br><br><button class="btn-p" onclick="calcUnit()">Convert</button><div id="tr" class="tool-res"></div>`,
-    pct:`<span class="tool-lbl">শতকরা হার % (যেমন: 15)</span><input type="number" id="ti1" class="s-input" placeholder="যেমন: 15"><span class="tool-lbl">মোট সংখ্যা (যেমন: 1000)</span><input type="number" id="ti2" class="s-input" placeholder="যেমন: 1000"><br><br><button class="btn-p" onclick="calcPct()">Calculate</button><div id="tr" class="tool-res"></div>`,
-    emi:`<span class="tool-lbl">লোনের পরিমাণ (যেমন: 100000)</span><input type="number" id="ti1" class="s-input" placeholder="যেমন: 100000"><span class="tool-lbl">বার্ষিক সুদ % (যেমন: 10)</span><input type="number" id="ti2" class="s-input" placeholder="যেমন: 10"><span class="tool-lbl">মাস (যেমন: 12)</span><input type="number" id="ti3" class="s-input" placeholder="যেমন: 12"><br><br><button class="btn-p" onclick="calcEMI()">Calculate EMI</button><div id="tr" class="tool-res"></div>`,
-    ddiff:`<span class="tool-lbl">শুরুর তারিখ</span><input type="date" id="ti1" class="s-input" value="2026-01-01"><span class="tool-lbl">শেষের তারিখ</span><input type="date" id="ti2" class="s-input" value="2026-12-31"><br><br><button class="btn-p" onclick="calcDDiff()">Calculate Days</button><div id="tr" class="tool-res"></div>`,
-    word:`<span class="tool-lbl">যেকোনো লেখা লিখুন (যেমন: Hello World 2026)</span><textarea id="ti1" class="s-input" rows="3" placeholder="যেমন: Hello World 2026" onkeyup="calcWord()"></textarea><div style="display:flex;gap:6px;margin-top:8px;"><button class="btn-p" onclick="ti1.value=ti1.value.toUpperCase();calcWord()">UPPER</button><button class="btn-p" onclick="ti1.value=ti1.value.toLowerCase();calcWord()">lower</button></div><div id="tr" class="tool-res"></div>`,
-    zakat:`<span class="tool-lbl">মোট সম্পদ/টাকা/সোনা (যেমন: 500000)</span><input type="number" id="ti1" class="s-input" placeholder="যেমন: 500000"><span class="tool-lbl">ঋণ থাকলে লিখুন (যেমন: 0)</span><input type="number" id="ti2" class="s-input" placeholder="যেমন: 0" value="0"><br><br><button class="btn-p" onclick="calcZakat()">Calculate 2.5%</button><div id="tr" class="tool-res"></div>`,
-    color:`<span class="tool-lbl">যেকোনো কালার সিলেক্ট করুন</span><input type="color" id="ti1" value="#6c5ce7" style="width:100%;height:50px;border:none;cursor:pointer;" oninput="pickCol()"><div id="tr" class="tool-res"></div>`,
-    short:`<span class="tool-lbl">বড় লিংক দিন (যেমন: https://google.com/search?q=movies)</span><input id="ti1" class="s-input" placeholder="যেমন: https://google.com"><br><br><button class="btn-p" onclick="shortUrl()">Shorten Link (With Ads)</button><div id="tr" class="tool-res"></div>`,
+    unit:`<span class="tool-lbl">Value</span><input type="number" id="ti1" class="s-input" value="5"><span class="tool-lbl">Convert</span><select id="ti2" class="s-input"><option value="km_m">KM ➔ Meter</option><option value="kg_g">KG ➔ Gram</option><option value="kg_lb">KG ➔ Pound</option><option value="c_f">°C ➔ °F</option><option value="f_c">°F ➔ °C</option></select><br><br><button class="btn-p" onclick="calcUnit()">Convert</button><div id="tr" class="tool-res"></div>`,
+    pct:`<span class="tool-lbl">Percentage %</span><input type="number" id="ti1" class="s-input" placeholder="15"><span class="tool-lbl">Total</span><input type="number" id="ti2" class="s-input" placeholder="1000"><br><br><button class="btn-p" onclick="calcPct()">Calculate</button><div id="tr" class="tool-res"></div>`,
+    emi:`<span class="tool-lbl">Loan Amount</span><input type="number" id="ti1" class="s-input" placeholder="100000"><span class="tool-lbl">Annual Interest %</span><input type="number" id="ti2" class="s-input" placeholder="10"><span class="tool-lbl">Months</span><input type="number" id="ti3" class="s-input" placeholder="12"><br><br><button class="btn-p" onclick="calcEMI()">Calculate EMI</button><div id="tr" class="tool-res"></div>`,
+    ddiff:`<span class="tool-lbl">Start Date</span><input type="date" id="ti1" class="s-input" value="2026-01-01"><span class="tool-lbl">End Date</span><input type="date" id="ti2" class="s-input" value="2026-12-31"><br><br><button class="btn-p" onclick="calcDDiff()">Calculate Days</button><div id="tr" class="tool-res"></div>`,
+    word:`<span class="tool-lbl">Enter Text</span><textarea id="ti1" class="s-input" rows="3" placeholder="Hello World 2026" onkeyup="calcWord()"></textarea><div style="display:flex;gap:6px;margin-top:8px;"><button class="btn-p" onclick="ti1.value=ti1.value.toUpperCase();calcWord()">UPPER</button><button class="btn-p" onclick="ti1.value=ti1.value.toLowerCase();calcWord()">lower</button></div><div id="tr" class="tool-res"></div>`,
+    zakat:`<span class="tool-lbl">Total Wealth</span><input type="number" id="ti1" class="s-input" placeholder="500000"><span class="tool-lbl">Debt (if any)</span><input type="number" id="ti2" class="s-input" placeholder="0" value="0"><br><br><button class="btn-p" onclick="calcZakat()">Calculate 2.5%</button><div id="tr" class="tool-res"></div>`,
+    color:`<span class="tool-lbl">Pick Color</span><input type="color" id="ti1" value="#6c5ce7" style="width:100%;height:50px;border:none;cursor:pointer;" oninput="pickCol()"><div id="tr" class="tool-res"></div>`,
+    short:`<span class="tool-lbl">Long URL</span><input id="ti1" class="s-input" placeholder="https://google.com"><br><br><button class="btn-p" onclick="shortUrl()">Shorten Link (With Ads)</button><div id="tr" class="tool-res"></div>`,
     mrec: recGroupLink
-      ? `<p style="font-size:13.5px;color:#475569;margin-bottom:12px;">মুভি রিকোয়েস্ট ও সাজেশন পেতে আমাদের অফিসিয়াল গ্রুপে জয়েন করুন!</p><div class="tool-res" style="margin-bottom:12px;text-align:center;">🔗 <b>${recGroupLink}</b></div><button class="btn-p" onclick="openTgLink('${recGroupLink}')">👥 Join Movie Group</button><br><br><button class="btn-p" style="background:#0f172a;" onclick="navigator.clipboard.writeText('${recGroupLink}');alert('✅ Group Link Copied!')">📋 Copy Group Link</button>`
-      : `<div class="tool-res" style="text-align:center;">⚠️ গ্রুপ লিংক এখনো সেট করা হয়নি!<br><small>অ্যাডমিন বটে <b>/setrecgroup https://t.me/...</b> দিয়ে গ্রুপ লিংক সেট করুন।</small></div>`
+      ? `<p style="font-size:13.5px;color:#475569;margin-bottom:12px;">Join our official Movie Recommendation group!</p><div class="tool-res" style="margin-bottom:12px;text-align:center;">🔗 <b>${recGroupLink}</b></div><button class="btn-p" onclick="openTgLink('${recGroupLink}')">👥 Join Movie Group</button><br><br><button class="btn-p" style="background:#0f172a;" onclick="navigator.clipboard.writeText('${recGroupLink}');alert('✅ Group Link Copied!')">📋 Copy Group Link</button>`
+      : `<div class="tool-res" style="text-align:center;">⚠️ Group link not set yet!<br><small>Admin: use <b>/setrecgroup https://t.me/...</b></small></div>`
   };
   b.innerHTML=ui[id];
   if(id==='blood')showBlood();
@@ -6577,7 +7732,7 @@ function calcBMI(){const w=+ti1.value,h=+ti2.value/100;if(!w||!h)return;const bm
 async function calcCurr(){const r=await(await fetch('/api/rates')).json(),v=+ti1.value*(r[ti3.value]/r[ti2.value]);tr.innerHTML=`💱 <b>${ti1.value} ${ti2.value} = ${v.toFixed(2)} ${ti3.value}</b>`;}
 function calcLove(){const s=(ti1.value+ti2.value).toLowerCase().replace(/\s/g,'');if(!s)return;let h=0;for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))%101;tr.innerHTML=`💘 Compatibility: <b>${Math.max(45,h)}%</b> ❤️`;}
 function genPass(){const cs="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%&*",n=Math.min(32,Math.max(6,+ti1.value||12));let p="";for(let i=0;i<n;i++)p+=cs[Math.floor(Math.random()*cs.length)];tr.innerHTML=`🔐 <b>${p}</b>`;}
-function showBlood(){const m={'O+':'Give: O+,A+,B+,AB+ | Take: O+,O-','O-':'Universal Donor! | Take: O-','A+':'Give: A+,AB+ | Take: A+,A-,O+,O-','A-':'Give: A+,A-,AB+,AB- | Take: A-,O-','B+':'Give: B+,AB+ | Take: B+,B-,O+,O-','B-':'Give: B+,B-,AB+,AB- | Take: B-,O-','AB+':'Give: AB+ | Take: All (Universal Receiver)','AB-':'Give: AB+,AB- | Take: AB-,A-,B-,O-'};tr.innerHTML=`🩸 <b>${ti1.value}:</b><br>${m[ti1.value]}`;}
+function showBlood(){const m={'O+':'Give: O+,A+,B+,AB+ | Take: O+,O-','O-':'Universal Donor! | Take: O-','A+':'Give: A+,AB+ | Take: A+,A-,O+,O-','A-':'Give: A+,A-,AB+,AB- | Take: A-,O-','B+':'Give: B+,AB+ | Take: B+,B-,O+,O-','B-':'Give: B+,B-,AB+,AB- | Take: B-,O-','AB+':'Give: AB+ | Take: All','AB-':'Give: AB+,AB- | Take: AB-,A-,B-,O-'};tr.innerHTML=`🩸 <b>${ti1.value}:</b><br>${m[ti1.value]}`;}
 function genQR(){if(!ti1.value)return;tr.innerHTML=`<img src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(ti1.value)}" style="border-radius:10px;">`;}
 function pickRand(){const a=ti1.value.split(/[,\n]+/).map(x=>x.trim()).filter(Boolean);if(a.length)tr.innerHTML=`🎲 Winner: <b>${a[Math.floor(Math.random()*a.length)]}</b>`;}
 function genStyle(){const t=ti1.value;if(!t){tr.innerHTML='';return;}const mp=(a,b)=>[...t].map(c=>{const i=c.charCodeAt(0);if(i>=65&&i<=90)return String.fromCodePoint(a+i-65);if(i>=97&&i<=122)return String.fromCodePoint(b+i-97);return c;}).join('');tr.innerHTML=[mp(0x1D400,0x1D41A),mp(0x1D4D0,0x1D4EA),mp(0x1D5D4,0x1D5EE),mp(0x1D670,0x1D68A),`★彡 ${t} 彡★`].map(x=>`<div style="padding:4px 0;border-bottom:1px solid #ddd;">${x}</div>`).join('');}
@@ -6591,23 +7746,27 @@ function pickCol(){const h=ti1.value,r=parseInt(h.slice(1,3),16),g=parseInt(h.sl
 async function shortUrl(){const res=await(await fetch('/api/shorten',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:ti1.value})})).json();if(res.status==='success'){tr.innerHTML=`🔗 <a href="${res.short_url}" target="_blank">${res.short_url}</a><br><br><button class="btn-p" onclick="navigator.clipboard.writeText('${res.short_url}');alert('✅ Short Link Copied!')">📋 Copy Short Link</button>`;}else{tr.innerHTML=res.msg;}}
 
 let earnState=null, pendingTaskData=null;
-async function loadEarn(){
-  const r=await fetch('/api/earn_info/'+userId),d=await r.json();
-  earnState=d;
-  let h=`<div class="card-box"><b>🎡 Daily Spin (${d.spins_done}/${d.spin_limit})</b> <small style="color:#64748b;">(${d.task_step||1} Step)</small><br><br><button class="btn-p" onclick="doEarn('spin')" ${d.spins_done>=d.spin_limit?'disabled':''}>Spin &amp; Earn</button></div>`;
-  h+=`<div class="card-box"><b>📱 Daily Task (${d.tasks_done}/${d.task_limit})</b> <small style="color:#64748b;">(${d.task_step||1} Step)</small><br><br><button class="btn-p" onclick="doEarn('task')" ${d.tasks_done>=d.task_limit?'disabled':''}>Complete Task</button></div>`;
+function renderEarnUI(){
+  const d=earnState; if(!d)return;
+  let h=`<div class="card-box"><b>${T('spinTitle')} (${d.spins_done}/${d.spin_limit})</b> <small style="color:#64748b;">(${d.task_step||1} ${T('step')})</small><br><br><button class="btn-p" onclick="doEarn('spin')" ${d.spins_done>=d.spin_limit?'disabled':''}>${T('spinBtn')}</button></div>`;
+  h+=`<div class="card-box"><b>${T('taskTitle')} (${d.tasks_done}/${d.task_limit})</b> <small style="color:#64748b;">(${d.task_step||1} ${T('step')})</small><br><br><button class="btn-p" onclick="doEarn('task')" ${d.tasks_done>=d.task_limit?'disabled':''}>${T('taskBtn')}</button></div>`;
   (d.custom_tasks||[]).forEach((t,idx)=>{
     const dn=(d.custom_tasks_done||[]).includes(t._id);
     if(t.task_type==='tg_join'){
-      h+=`<div class="card-box"><b>📢 ${t.title} (+${t.coin}C)</b><div style="font-size:11.5px;color:#64748b;margin:4px 0 10px 0;">Telegram Join Task • জয়েন না করলে Verify হবে না</div><div style="display:flex;gap:8px;"><button class="btn-p" style="background:linear-gradient(90deg,#0ea5e9,#2563eb);" onclick="openTgLink('${t.link}')">📢 Join</button><button class="btn-p" onclick="verifyTgTask('${t._id}')" ${dn?'disabled':''}>${dn?'Verified ✅':'✅ Verify'}</button></div></div>`;
+      h+=`<div class="card-box"><b>📢 ${trPostText(t.title)} (+${t.coin}C)</b><div style="font-size:11.5px;color:#64748b;margin:4px 0 10px 0;">${T('tgHint')}</div><div style="display:flex;gap:8px;"><button class="btn-p" style="background:linear-gradient(90deg,#0ea5e9,#2563eb);" onclick="openTgLink('${t.link}')">${T('joinBtn')}</button><button class="btn-p" onclick="verifyTgTask('${t._id}')" ${dn?'disabled':''}>${dn?T('verDone'):T('verBtn')}</button></div></div>`;
       return;
     }
     const isZ=(t.task_type==='zone'||!!t.zone_id);
     const badge=isZ?`📺 Monetag Zone (${t.zone_id})`:`🔗 Direct Link`;
     const stp=t.steps>0?t.steps:(d.task_step||1);
-    h+=`<div class="card-box"><b>💎 ${t.title} (+${t.coin}C)</b><div style="font-size:11.5px;color:#64748b;margin:4px 0 10px 0;">${badge} • ${stp} Step</div><button class="btn-p" onclick="doCustomEarnIdx(${idx})" ${dn?'disabled':''}>${dn?'Completed':'Complete'}</button></div>`;
+    h+=`<div class="card-box"><b>💎 ${trPostText(t.title)} (+${t.coin}C)</b><div style="font-size:11.5px;color:#64748b;margin:4px 0 10px 0;">${badge} • ${stp} ${T('step')}</div><button class="btn-p" onclick="doCustomEarnIdx(${idx})" ${dn?'disabled':''}>${dn?T('doneBtn'):T('compBtn')}</button></div>`;
   });
   document.getElementById('earn-area').innerHTML=h;
+}
+async function loadEarn(){
+  const r=await fetch('/api/earn_info/'+userId);
+  earnState=await r.json();
+  renderEarnUI();
 }
 
 async function verifyTgTask(tid){
@@ -6620,26 +7779,21 @@ async function verifyTgTask(tid){
 function renderTaskStepModal(){
   if(!pendingTaskData)return;
   const {title,currentStep,totalSteps,mode,zoneList,linkList,fixedZone,fixedLink,waitT}=pendingTaskData;
-  document.getElementById('task-step-badge').innerText=`Step ${currentStep} / ${totalSteps}`;
-  document.getElementById('task-modal-title').innerText=title||'টাস্ক ভেরিফিকেশন';
-
+  document.getElementById('task-step-badge').innerText=`${T('step')} ${currentStep} / ${totalSteps}`;
+  document.getElementById('task-modal-title').innerText=title||'Task Verification';
   let h='';
   if(mode==='zone'){
-    document.getElementById('task-modal-desc').innerText=`Monetag Zone (${fixedZone}) অ্যাড দেখে স্টেপ সম্পন্ন করুন:`;
-    h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#6c5ce7,#4f46e5);" onclick="runTaskMonetag('${fixedZone}')"><span>📺 Monetag Ad (Step ${currentStep}/${totalSteps})</span><span>Zone ${fixedZone} ⚡</span></button>`;
+    document.getElementById('task-modal-desc').innerText=`Monetag Zone (${fixedZone})`;
+    h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#6c5ce7,#4f46e5);" onclick="runTaskMonetag('${fixedZone}')"><span>📺 Monetag Ad (${T('step')} ${currentStep}/${totalSteps})</span><span>Zone ${fixedZone} ⚡</span></button>`;
   } else if(mode==='link'){
-    document.getElementById('task-modal-desc').innerText=`ডিরেক্ট লিংক ভিজিট করে স্টেপ সম্পন্ন করুন (সময়ের আগে ব্যাক করবেন না):`;
-    h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#ff512f,#dd2476);" onclick="runTaskLink('${encodeURIComponent(fixedLink)}')"><span>🔗 Direct Link Ad (Step ${currentStep}/${totalSteps})</span><span>${waitT}s ⏳</span></button>`;
+    document.getElementById('task-modal-desc').innerText=T('adMsg');
+    h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#ff512f,#dd2476);" onclick="runTaskLink('${encodeURIComponent(fixedLink)}')"><span>🔗 Direct Link Ad (${T('step')} ${currentStep}/${totalSteps})</span><span>${waitT}s ⏳</span></button>`;
   } else {
-    document.getElementById('task-modal-desc').innerText='অ্যাড শেষ না হওয়া পর্যন্ত ব্যাক করবেন না। নিচের যেকোনো একটি মাধ্যমে ভেরিফাই করুন:';
+    document.getElementById('task-modal-desc').innerText=T('adMsg');
     const rz=zoneList.length?zoneList[Math.floor(Math.random()*zoneList.length)]:null;
     const rl=linkList.length?linkList[Math.floor(Math.random()*linkList.length)]:null;
-    if(rz){
-      h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#6c5ce7,#4f46e5);" onclick="runTaskMonetag('${rz}')"><span>📺 Monetag Ad দিয়ে Complete করুন</span><span>Step ${currentStep}/${totalSteps} ⚡</span></button>`;
-    }
-    if(rl){
-      h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#ff512f,#dd2476);" onclick="runTaskLink('${encodeURIComponent(rl)}')"><span>🔗 Direct Link দিয়ে Complete করুন</span><span>${waitT}s ⏳</span></button>`;
-    }
+    if(rz)h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#6c5ce7,#4f46e5);" onclick="runTaskMonetag('${rz}')"><span>📺 Monetag Ad</span><span>${T('step')} ${currentStep}/${totalSteps} ⚡</span></button>`;
+    if(rl)h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#ff512f,#dd2476);" onclick="runTaskLink('${encodeURIComponent(rl)}')"><span>🔗 Direct Link</span><span>${waitT}s ⏳</span></button>`;
   }
   document.getElementById('task-options-area').innerHTML=h;
   document.getElementById('task-ad-modal').style.display='flex';
@@ -6647,111 +7801,65 @@ function renderTaskStepModal(){
 
 async function completeTaskStep(){
   if(!pendingTaskData)return;
-  if(pendingTaskData.currentStep<pendingTaskData.totalSteps){
-    pendingTaskData.currentStep++;
-    renderTaskStepModal();
-    return;
-  }
-  const tp=pendingTaskData.claimType;
-  const tok=curAdToken; curAdToken=null;
+  if(pendingTaskData.currentStep<pendingTaskData.totalSteps){pendingTaskData.currentStep++;renderTaskStepModal();return;}
+  const tp=pendingTaskData.claimType, tok=curAdToken; curAdToken=null;
   const ok=await claimEarn(tp,tok);
-  if(ok){
-    pendingTaskData=null;
-    document.getElementById('task-ad-modal').style.display='none';
-  } else if(pendingTaskData){
-    renderTaskStepModal();
-  }
+  if(ok){pendingTaskData=null;document.getElementById('task-ad-modal').style.display='none';}
+  else if(pendingTaskData)renderTaskStepModal();
 }
 
 async function runTaskMonetag(zid){
   document.getElementById('task-ad-modal').style.display='none';
   await startServerAdToken('earn',pendingTaskData?pendingTaskData.claimType:'earn','monetag');
-  const mWait=Number(adConfig.monetag_wait||0);
-  const t0=Date.now();
-  const ok=await ensureZoneSdk(zid);
+  const mWait=Number(adConfig.monetag_wait||0), t0=Date.now(), ok=await ensureZoneSdk(zid);
   if(ok&&typeof window['show_'+zid]==='function'){
     try{
       await window['show_'+zid]();
       const el=(Date.now()-t0)/1000;
-      if(adConfig.strict_ad && mWait>0 && el<mWait){
-        curAdToken=null;
-        alert(`❌ অ্যাড শেষ হওয়ার আগেই ব্যাক করেছেন (${Math.floor(el)}s)! অন্তত ${mWait}s দেখুন।`);
-        if(pendingTaskData)renderTaskStepModal();
-        return;
-      }
-      await completeTaskStep();
-      return;
-    }catch(e){
-      curAdToken=null;
-      alert('❌ অ্যাড সম্পূর্ণ না করেই ব্যাক করেছেন! কোনো কয়েন পাবেন না, আবার অ্যাড দেখুন।');
-      if(pendingTaskData)renderTaskStepModal();
-      return;
-    }
+      if(adConfig.strict_ad && mWait>0 && el<mWait){curAdToken=null;alert(`❌ Too fast (${Math.floor(el)}s)!`);if(pendingTaskData)renderTaskStepModal();return;}
+      await completeTaskStep(); return;
+    }catch(e){curAdToken=null;alert('❌ Ad not completed!');if(pendingTaskData)renderTaskStepModal();return;}
   }
-  curAdToken=null;
-  alert('⚠️ Monetag অ্যাড লোড হয়নি, অনুগ্রহ করে Direct Link ব্যবহার করুন।');
+  curAdToken=null; alert('⚠️ Monetag ad failed to load, use Direct Link.');
   if(pendingTaskData)renderTaskStepModal();
 }
 
 function runTaskLink(encLink){
-  const link=decodeURIComponent(encLink||'');
-  const wt=(pendingTaskData&&pendingTaskData.waitT)||10;
+  const link=decodeURIComponent(encLink||''), wt=(pendingTaskData&&pendingTaskData.waitT)||10;
   document.getElementById('task-ad-modal').style.display='none';
   runAdTimer(link,wt,async()=>{await completeTaskStep();},()=>{if(pendingTaskData)renderTaskStepModal();},{kind:'earn',target:pendingTaskData?pendingTaskData.claimType:'earn'});
 }
 
 async function doEarn(tp){
   const ad=await(await fetch('/api/get_earn_ad/'+tp)).json();
-  const zList=ad.zone_ids||zoneIds||[];
-  const lList=ad.ad_links||[];
-  const steps=Math.max(1,ad.task_step||(earnState&&earnState.task_step)||1);
-  if(!zList.length&&!lList.length){
-    return claimEarn(tp,null);
-  }
-  pendingTaskData={
-    claimType:tp,
-    title:tp==='spin'?'🎡 Daily Spin Verification':'📱 Daily Task Verification',
-    mode:'popup',
-    totalSteps:steps,
-    currentStep:1,
-    zoneList:zList,
-    linkList:lList,
-    waitT:ad.wait_time||adConfig.task_wait_sec||10
-  };
+  const zList=ad.zone_ids||zoneIds||[], lList=ad.ad_links||[], steps=Math.max(1,ad.task_step||(earnState&&earnState.task_step)||1);
+  if(!zList.length&&!lList.length)return claimEarn(tp,null);
+  pendingTaskData={claimType:tp,title:tp==='spin'?T('spinTitle'):T('taskTitle'),mode:'popup',totalSteps:steps,currentStep:1,zoneList:zList,linkList:lList,waitT:ad.wait_time||adConfig.task_wait_sec||10};
   renderTaskStepModal();
 }
 
 function doCustomEarnIdx(idx){
   if(!earnState||!earnState.custom_tasks)return;
-  const t=earnState.custom_tasks[idx];
-  if(!t)return;
-  const steps=t.steps>0?t.steps:(earnState.task_step||1);
-  const isZ=(t.task_type==='zone'||!!t.zone_id);
-  pendingTaskData={
-    claimType:'custom_'+t._id,
-    title:'💎 '+t.title,
-    mode:isZ?'zone':'link',
-    totalSteps:Math.max(1,steps),
-    currentStep:1,
-    fixedZone:t.zone_id||'',
-    fixedLink:t.link||'',
-    zoneList:[],
-    linkList:[],
-    waitT:earnState.wait_time||adConfig.task_wait_sec||10
-  };
+  const t=earnState.custom_tasks[idx]; if(!t)return;
+  const steps=t.steps>0?t.steps:(earnState.task_step||1), isZ=(t.task_type==='zone'||!!t.zone_id);
+  pendingTaskData={claimType:'custom_'+t._id,title:'💎 '+t.title,mode:isZ?'zone':'link',totalSteps:Math.max(1,steps),currentStep:1,fixedZone:t.zone_id||'',fixedLink:t.link||'',zoneList:[],linkList:[],waitT:earnState.wait_time||adConfig.task_wait_sec||10};
   renderTaskStepModal();
 }
 
 function doCustomEarn(id,lk){runAdTimer(lk,10,()=>claimEarn('custom_'+id,curAdToken),null,{kind:'earn',target:'custom_'+id});}
 async function claimEarn(tp,adTok){
   const d=await(await fetch('/api/claim_earn',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,type:tp,ad_token:adTok})})).json();
-  alert(d.msg);
-  loadUser();loadEarn();
-  return d.status==='success';
+  alert(d.msg); loadUser(); loadEarn(); return d.status==='success';
 }
 async function redeemCoupon(){const c=document.getElementById('coupon-inp').value.trim();if(!c)return;const d=await(await fetch('/api/redeem',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,code:c})})).json();alert(d.msg);if(d.status==='success'){document.getElementById('coupon-inp').value='';loadUser();}}
-async function sendMovieRequest(){const n=document.getElementById('req-inp').value.trim();if(!n)return;const d=await(await fetch('/api/request_movie',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,movie_name:n})})).json();alert(d.msg);document.getElementById('req-inp').value='';}
-async function buyWithCoin(pid,cost){if(!confirm(`${cost} কয়েন দিয়ে কিনবেন?`))return;const d=await(await fetch('/api/buy_with_coin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,pkg_id:pid})})).json();alert(d.msg);loadUser();}
+async function sendMovieRequest(){
+  const n=document.getElementById('req-inp').value.trim();
+  if(!n)return;
+  const d=await(await fetch('/api/request_movie',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,full_name:userFullName,movie_name:n,source:'Profile'})})).json();
+  alert(d.msg);
+  document.getElementById('req-inp').value='';
+}
+async function buyWithCoin(pid,cost){if(!confirm(`${cost} Coins?`))return;const d=await(await fetch('/api/buy_with_coin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,pkg_id:pid})})).json();alert(d.msg);loadUser();}
 function switchPkgTab(tp, btn){
   document.querySelectorAll('.pkg-tab').forEach(b=>b.classList.remove('active'));
   if(btn)btn.classList.add('active');
@@ -6762,7 +7870,7 @@ function switchPkgTab(tp, btn){
     if(show)cnt++;
   });
   const emp=document.getElementById('pkg-empty-msg');
-  if(emp)emp.style.display=cnt===0?'block':'none';
+  if(emp){emp.innerText=T('noPkg');emp.style.display=cnt===0?'block':'none';}
 }
 switchPkgTab('coin', document.querySelector('.pkg-tab.active'));
 function copyRef(){const i=document.getElementById('ref-inp');i.select();navigator.clipboard.writeText(i.value);alert('✅ Link Copied!');}
@@ -6798,7 +7906,7 @@ def _fetch_shell_payload():
         except: return []
 
     def q_upcs():
-        try: return list(sync_db["upcoming"].find().sort("_id", -1))
+        try: return list(sync_db["upcoming"].find({"published": {"$ne": True}}, {"poster_b64": 0, "seasons": 0, "qualities": 0}).sort("_id", -1))
         except: return []
 
     def q_pkgs():
@@ -6951,12 +8059,16 @@ def _fetch_home_payload():
             indexed_seasons.sort(key=lambda x: natural_sort_key(x["season_no"]))
 
             doc_cats = get_doc_categories(doc)
+            yr_val = str(doc.get("year") or "").strip()
+            if not yr_val:
+                yi = extract_year_int(doc)
+                if yi > 0: yr_val = str(yi)
             clean_doc = {
                 "_id": fid,
                 "type": doc.get("type", "movie"),
                 "title": doc.get("title", ""),
                 "name": doc.get("name", ""),
-                "year": doc.get("year", ""),
+                "year": yr_val,
                 "category": doc.get("category", "All"),
                 "categories": doc_cats,
                 "language": doc.get("language", ""),
@@ -6967,7 +8079,8 @@ def _fetch_home_payload():
                 "created_at": doc.get("created_at", ""),
                 "views": doc.get("views", 0),
                 "likes": doc.get("likes", []),
-                "comments": doc.get("comments", []),
+                "comments": [],
+                "comments_count": len(doc.get("comments", [])),
                 "qualities": [
                     {"name": q.get("name", "HD"), "lang": q.get("lang", ""), "orig_idx": qi}
                     for qi, q in enumerate(doc.get("qualities", []))
@@ -6976,6 +8089,7 @@ def _fetch_home_payload():
             }
             files.append(clean_doc)
 
+        files = sort_files_year_title(files)
         payload = {
             **shell,
             "files": files
@@ -7010,7 +8124,8 @@ def home():
         try: initial_user = build_user_state_dict(int(uid_arg))
         except: pass
 
-    initial_files = p["files"][:15] if p.get("files") else []
+    initial_files = p["files"][:10] if p.get("files") else []
+    mq_txt = config.get("marquee_text", "VLC Player অথবা MX Player দিয়ে চালিয়ে দেখুন। ✅ সাউন্ড/অডিও সমস্যা হলে ভিডিওটি ডাউনলোড করে দেখুন।")
 
     ad_config = {
         "ads_on": config.get("ads_on", True),
@@ -7028,7 +8143,7 @@ def home():
         "wait_times": config.get("direk_wait", [5])
     }
 
-    html = render_template_string(
+    html_out = render_template_string(
         HTML_TEMPLATE,
         files_json=json.dumps(initial_files, default=str),
         categories_json=json.dumps(p["cats"]),
@@ -7050,10 +8165,11 @@ def home():
         rec_group_link_json=json.dumps(config.get("rec_group_link", "")),
         has_tutorial_json=json.dumps(bool(tut_vid or p["tutorials"])),
         tutorial_ver_json=json.dumps(tut_ver),
-        marquee_text=config.get("marquee_text", "VLC Player অথবা MX Player দিয়ে চালিয়ে দেখুন। ✅ সাউন্ড/অডিও সমস্যা হলে ভিডিওটি ডাউনলোড করে দেখুন।"),
+        marquee_text=mq_txt,
+        marquee_text_json=json.dumps(mq_txt),
         ref_coin=config.get("ref_coin", 10)
     )
-    return Response(html, mimetype="text/html", headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
+    return Response(html_out, mimetype="text/html", headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
 
 app_flask = web
 
@@ -7083,14 +8199,17 @@ async def main_bot():
             BotCommand("tutorial", "টিউটোরিয়াল ভিডিও দেখুন"),
             BotCommand("cmd", "সকল কমান্ড ও উদাহরণ (Admin)"),
             BotCommand("stats", "বট স্ট্যাটিস্টিকস (Admin)"),
+            BotCommand("uptime", "৩০ সেকেন্ডের আপটাইম রোবট (Admin)"),
             BotCommand("movies", "নতুন মুভি এড (Admin)"),
             BotCommand("editemovies", "মুভি এডিট (Admin)"),
             BotCommand("deletedmovies", "মুভি ডিলিট (Admin)"),
             BotCommand("addseries", "নতুন ওয়েব সিরিজ এড (Admin)"),
             BotCommand("editeseries", "ওয়েব সিরিজ এডিট (Admin)"),
             BotCommand("deleteseries", "সিরিজ ডিলিট (Admin)"),
-            BotCommand("addupcoming", "আপকামিং শিডিউল এড (Admin)"),
+            BotCommand("addupcoming", "আপকামিং বা অটো-পোস্ট এড (Admin)"),
             BotCommand("delupcoming", "আপকামিং ডিলিট (Admin)"),
+            BotCommand("frotect", "মুভি/সিরিজ ফরোয়ার্ড প্রোটেক্ট (Admin)"),
+            BotCommand("frotectadult", "১৮+ অ্যাডাল্ট ফরোয়ার্ড প্রোটেক্ট (Admin)"),
             BotCommand("setcategory", "ক্যাটাগরি এড (Admin)"),
             BotCommand("deletecategory", "ক্যাটাগরি ডিলিট (Admin)"),
             BotCommand("loadtime", "ফাইল লোডিং সময় সেট (Admin)"),
