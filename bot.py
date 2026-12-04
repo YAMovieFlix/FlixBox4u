@@ -6028,7 +6028,7 @@ def api_home_data():
     if uid_arg.isdigit():
         try: u_state = build_user_state_dict(int(uid_arg))
         except: pass
-    resp = jsonify({"files": p["files"], "user": u_state})
+    resp = jsonify({"files": p["files"], "user": u_state, "ad_browser": p["config"].get("ad_browser", "inapp")})
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return resp
 # ==========================================
