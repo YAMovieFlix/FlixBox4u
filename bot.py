@@ -8223,6 +8223,7 @@ def home():
 
     ad_config = {
         "ads_on": config.get("ads_on", True),
+        "ad_browser": config.get("ad_browser", "inapp"),
         "strict_ad": bool(config.get("strict_ad", True)),
         "blur_sec": int(config.get("blur_sec", 20)),
         "coin_price": config.get("premium_vid_coin", 50),
