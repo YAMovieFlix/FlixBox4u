@@ -6972,7 +6972,7 @@ body.yt-search-idle #cat-pills,body.yt-search-idle #lang-pills,body.yt-search-id
 
 .pop-timer-card{background:linear-gradient(135deg,#1e1b4b,#312e81,#4c1d95);color:#fff;border-radius:18px;padding:16px;margin:12px 14px;box-shadow:0 8px 24px rgba(79,70,229,.3);border:1.5px solid rgba(167,139,250,.45);display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer}
 .pop-clk-ico{width:52px;height:52px;border-radius:16px;background:rgba(255,255,255,.15);display:flex;align-items:center;justify-content:center;font-size:28px;flex-shrink:0;animation:floatLogo 2s ease-in-out infinite}
-.pop-full-ov{display:none;position:fixed;inset:0;width:100%;height:100vh;z-index:10040;background:#090d16;color:#fff;flex-direction:column}
+.pop-full-ov{display:none;position:fixed;inset:0;width:100%;height:100vh;z-index:9900;background:#090d16;color:#fff;flex-direction:column}
 .pop-full-hdr{background:#111827;padding:10px 12px;border-bottom:1px solid rgba(255,255,255,.12);flex-shrink:0}
 .pop-full-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .pop-clk-num{font-size:26px;font-weight:800;color:#38bdf8;font-variant-numeric:tabular-nums;line-height:1}
