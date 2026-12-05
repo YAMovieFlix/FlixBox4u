@@ -5904,7 +5904,8 @@ def api_ad_start():
 # ==========================================
 @web.route('/api/pop_ads/<int:uid>')
 def api_pop_ads(uid):
-    conf = get_sync_ad_meta()["conf"]
+    meta = get_sync_ad_meta()
+    conf = meta["conf"]
     total_min = float(conf.get("pop_time_min", 2) or 2)
     total_sec = max(5, int(round(total_min * 60)))
     stop_sec = max(0, int(conf.get("pop_stop_sec", 30) or 0))
@@ -5923,36 +5924,101 @@ def api_pop_ads(uid):
         "total_sec": total_sec,
         "stop_sec": stop_sec,
         "pop_coin": pop_coin,
-        "ads": ads_out
+        "ads": ads_out,
+        "fallback_links": meta["links"],
+        "zone_ids": meta["zones"]
     })
 
 @web.route('/pop_frame')
 def serve_pop_frame():
+    meta = get_sync_ad_meta()
     items = list(sync_db["pop_ads"].find().sort("_id", -1))
+    paused = (request.args.get("paused") == "1")
+    btn_lbl = html.escape(request.args.get("lbl") or "▶️ Click Ad & Resume Timer")
+    pause_msg = html.escape(request.args.get("pmsg") or "⏸️ Timer paused! Tap the button below to open ad & resume:")
+
     blocks = []
+    pop_scripts = []
+    direct_urls = []
     for idx, it in enumerate(items, 1):
         c = str(it.get("code", "")).strip()
         k = it.get("kind", "html")
-        if k == "url":
+        low = c.lower()
+        if k == "url" and c:
+            direct_urls.append(c)
             js_u = json.dumps(c)
             blocks.append(f'<div class="b-card" onclick="openExtAd({js_u})">🔥 Sponsored Ad #{idx} — Tap to View Full Ad ↗️</div>')
-        elif k == "html":
+        elif k == "popscript" and c:
+            if any(tag in low for tag in ("<div", "<ins", "<iframe", "<a ")):
+                blocks.append(f'<div class="b-wrap">{c}</div>')
+            else:
+                pop_scripts.append(c)
+        elif k == "html" and c:
             blocks.append(f'<div class="b-wrap">{c}</div>')
-    body_html = "\n".join(blocks) if blocks else ""
+
+    if not direct_urls:
+        direct_urls = list(meta["links"] or [])
+
+    mid = (len(blocks) // 2) if len(blocks) >= 2 else len(blocks)
+    top_html = "\n".join(blocks[:mid])
+    bot_html = "\n".join(blocks[mid:])
+    scripts_html = "\n".join(pop_scripts)
+    resume_disp = "flex" if paused else "none"
+
     page = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <style>
 *{{box-sizing:border-box}}
-html,body{{margin:0;padding:8px;min-height:100vh;width:100%;background:#090d16;color:#fff;font-family:system-ui,sans-serif;overflow-x:hidden}}
-.b-wrap{{margin:10px auto;width:100%;text-align:center;border-radius:12px;background:rgba(255,255,255,.04);padding:8px;min-height:60px;overflow:auto}}
-.b-wrap iframe{{max-width:100%!important}}
-.b-card{{margin:10px auto;padding:16px 14px;border-radius:14px;background:linear-gradient(90deg,#4f46e5,#ec4899);color:#fff;font-weight:700;font-size:14px;text-align:center;cursor:pointer;box-shadow:0 4px 15px rgba(79,70,229,.35)}}
+html,body{{margin:0;padding:8px;min-height:100vh;width:100%;background:#090d16;color:#fff;font-family:system-ui,sans-serif;overflow-x:hidden;display:flex;flex-direction:column;align-items:center}}
+.b-wrap{{margin:8px auto;width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;border-radius:12px;background:rgba(255,255,255,.04);padding:8px;min-height:60px;overflow:auto}}
+.b-wrap iframe,.b-wrap img{{max-width:100%!important}}
+.b-card{{margin:8px auto;width:100%;padding:16px 14px;border-radius:14px;background:linear-gradient(90deg,#4f46e5,#ec4899);color:#fff;font-weight:700;font-size:14px;text-align:center;cursor:pointer;box-shadow:0 4px 15px rgba(79,70,229,.35)}}
+.mid-resume{{width:100%;margin:12px auto;padding:14px 12px;border-radius:16px;background:rgba(30,27,75,.92);border:1.5px solid rgba(255,81,47,.7);box-shadow:0 6px 24px rgba(221,36,118,.35);flex-direction:column;align-items:center;gap:8px;text-align:center}}
+.mid-pause-txt{{font-size:12.5px;font-weight:700;color:#fca5a5}}
+.mid-resume-btn{{width:100%;border:none;border-radius:12px;padding:13px 16px;background:linear-gradient(90deg,#ff512f,#dd2476);color:#fff;font-size:14.5px;font-weight:800;cursor:pointer;box-shadow:0 4px 15px rgba(221,36,118,.45)}}
+.mid-resume-btn:active{{transform:scale(.96)}}
 </style>
 <script>
+const DIRECT_URLS={json.dumps(direct_urls)};
 function openExtAd(u){{
   try{{window.parent.postMessage({{popOpenUrl:u}},'*');}}catch(e){{}}
 }}
-</script></head><body>{body_html}</body></html>"""
+function onFrameResumeClick(){{
+  var box=document.getElementById('mid-resume-box');
+  if(box)box.style.display='none';
+  var picked='';
+  if(DIRECT_URLS.length){{
+    picked=DIRECT_URLS[Math.floor(Math.random()*DIRECT_URLS.length)];
+  }}
+  var hasTg=false;
+  try{{hasTg=!!(window.parent&&window.parent.Telegram&&window.parent.Telegram.WebApp&&window.parent.Telegram.WebApp.openLink);}}catch(e){{}}
+  var opened=false;
+  if(picked && !hasTg){{
+    try{{var w=window.open(picked,'_blank');opened=(w!==null);}}catch(e){{}}
+  }}
+  try{{window.parent.postMessage({{popAction:'resume',url:picked,alreadyOpened:opened}},'*');}}catch(e){{}}
+}}
+window.addEventListener('message',function(ev){{
+  if(!ev||!ev.data)return;
+  var box=document.getElementById('mid-resume-box');
+  if(!box)return;
+  if(ev.data.popState==='paused'){{
+    if(ev.data.pmsg)document.getElementById('mid-pause-msg').innerText=ev.data.pmsg;
+    if(ev.data.lbl)document.getElementById('mid-resume-btn').innerText=ev.data.lbl;
+    box.style.display='flex';
+  }}else if(ev.data.popState==='running'||ev.data.popState==='done'){{
+    box.style.display='none';
+  }}
+}});
+</script></head><body>
+{top_html}
+<div id="mid-resume-box" class="mid-resume" style="display:{resume_disp};">
+  <div id="mid-pause-msg" class="mid-pause-txt">{pause_msg}</div>
+  <button type="button" id="mid-resume-btn" class="mid-resume-btn" onclick="onFrameResumeClick()">{btn_lbl}</button>
+</div>
+{bot_html}
+{scripts_html}
+</body></html>"""
     return Response(page, mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 @web.route('/api/pop_start', methods=['POST'])
