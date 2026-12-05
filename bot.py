@@ -6085,11 +6085,12 @@ p{margin:0 0 18px 0;font-size:13.5px;color:#64748b}
       <div class="inapp-ad-ttl" id="inapp-ad-ttl">🔒 WebApp Ad Browser</div>
       <div class="inapp-ad-url" id="inapp-ad-url"></div>
     </div>
+    <button type="button" class="inapp-back-btn" onclick="var u=document.getElementById('inapp-ad-url').innerText;if(u){if(tg&&tg.openLink)tg.openLink(u);else window.open(u,'_blank');}">🌐</button>
     <div id="inapp-ad-badge" class="inapp-ad-badge">⏳ {{ wait_time }}s</div>
   </div>
   <div class="inapp-ad-body">
     <div id="inapp-ad-loader" class="inapp-ad-loader">⏳ অ্যাড লোড হচ্ছে...</div>
-    <iframe id="inapp-ad-frame" class="inapp-ad-frame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer"></iframe>
+    <iframe id="inapp-ad-frame" class="inapp-ad-frame" referrerpolicy="no-referrer-when-downgrade" allow="autoplay; fullscreen; popups"></iframe>
   </div>
 </div>
 
