@@ -7104,18 +7104,24 @@ body.yt-search-idle #cat-pills,body.yt-search-idle #lang-pills,body.yt-search-id
   <button id="ad-action-btn" class="btn-p" style="display:none;"></button>
 </div></div>
 
-<div id="pop-timer-modal" class="modal-ov"><div class="modal-card" style="max-width:410px;">
-  <button onclick="closePopTimerModal()" style="position:absolute;top:12px;right:14px;background:#f1f5f9;border:none;width:30px;height:30px;border-radius:50%;font-size:16px;cursor:pointer;">✕</button>
-  <div style="font-size:42px;margin-bottom:2px;">⏰</div>
-  <h3 id="pop-m-title" style="margin:0 0 4px 0;color:#1e1b4b;">Timer Coin</h3>
-  <div id="pop-m-sub" style="font-size:12.5px;color:#64748b;"></div>
-  <div class="pop-clk-num" id="pop-clk-num">00:00</div>
-  <div class="pop-prog-w"><div class="pop-prog-f" id="pop-prog-f"></div></div>
-  <div id="pop-status-txt" style="font-size:13px;font-weight:700;color:#475569;margin-bottom:10px;"></div>
-  <button id="pop-resume-btn" class="btn-p" style="display:none;background:linear-gradient(90deg,#ff512f,#dd2476);margin-bottom:8px;" onclick="resumePopTimer()">▶️ Click Ad &amp; Resume Timer</button>
-  <button id="pop-claim-btn" class="btn-p" style="display:none;background:linear-gradient(90deg,#10b981,#059669);margin-bottom:8px;" onclick="claimPopCoins()">🎉 Claim Timer Coins</button>
+<div id="pop-timer-modal" class="pop-full-ov">
+  <div class="pop-full-hdr">
+    <div class="pop-full-top">
+      <button onclick="closePopTimerModal()" class="inapp-back-btn">❮ Back</button>
+      <div style="text-align:center;flex:1;min-width:0;">
+        <div id="pop-m-title" style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⏰ Timer Coin</div>
+        <div id="pop-m-sub" style="font-size:11px;color:#94a3b8;"></div>
+      </div>
+      <div class="pop-clk-num" id="pop-clk-num">00:00</div>
+    </div>
+    <div class="pop-prog-w"><div class="pop-prog-f" id="pop-prog-f"></div></div>
+    <div id="pop-status-txt" style="font-size:12px;font-weight:700;color:#cbd5e1;text-align:center;margin-bottom:6px;"></div>
+    <button id="pop-resume-btn" class="btn-p" style="display:none;background:linear-gradient(90deg,#ff512f,#dd2476);padding:10px;margin-bottom:4px;" onclick="resumePopTimer()">▶️ Click Ad &amp; Resume Timer</button>
+    <button id="pop-claim-btn" class="btn-p" style="display:none;background:linear-gradient(90deg,#10b981,#059669);padding:10px;margin-bottom:4px;" onclick="claimPopCoins()">🎉 Claim Timer Coins</button>
+  </div>
+  <div id="pop-injected-scripts" style="display:none;"></div>
   <div class="pop-banners-box" id="pop-banners-area"></div>
-</div></div>
+</div>
 
 <div id="inapp-ad-ov" class="inapp-ad-ov">
   <div class="inapp-ad-hdr">
@@ -7124,11 +7130,12 @@ body.yt-search-idle #cat-pills,body.yt-search-idle #lang-pills,body.yt-search-id
       <div class="inapp-ad-ttl" id="inapp-ad-ttl">🔒 WebApp Ad Browser</div>
       <div class="inapp-ad-url" id="inapp-ad-url"></div>
     </div>
+    <button type="button" class="inapp-back-btn" onclick="var u=document.getElementById('inapp-ad-url').innerText;if(u)openAdExternalBrowser(u,'default');">🌐</button>
     <div id="inapp-ad-badge" class="inapp-ad-badge">⏳ 5s</div>
   </div>
   <div class="inapp-ad-body">
     <div id="inapp-ad-loader" class="inapp-ad-loader">⏳ Loading ad...</div>
-    <iframe id="inapp-ad-frame" class="inapp-ad-frame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer"></iframe>
+    <iframe id="inapp-ad-frame" class="inapp-ad-frame" referrerpolicy="no-referrer-when-downgrade" allow="autoplay; fullscreen; popups"></iframe>
   </div>
 </div>
 
