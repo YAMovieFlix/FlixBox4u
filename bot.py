@@ -1,6 +1,6 @@
-import os, sys, re, asyncio, threading, random, string, time, requests, json, base64, socket, io, traceback, gzip, hashlib, secrets, html, difflib
+import os, sys, re, asyncio, threading, random, string, time, requests, json, base64, socket, io, traceback, gzip, hashlib, secrets, html, difflib, queue
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from datetime import datetime, timedelta
 from requests.adapters import HTTPAdapter
 try:
@@ -74,12 +74,17 @@ users_col, files_col, cats_col, langs_col, tasks_col, titles_col = None, None, N
 pkgs_col, links_col, config_col, channels_col, coupons_col, mongos_col = None, None, None, None, None, None
 auto_channels_col, promotions_col, zone_ids_col, upcoming_col = None, None, None, None
 posters_col, short_links_col, tutorials_col, requests_col = None, None, None, None
+pop_ads_col, stream_links_col = None, None
 sync_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=8000, connectTimeoutMS=6000, socketTimeoutMS=10000, maxPoolSize=50)
 sync_db = sync_client["NewBot"]
 
 POSTER_CACHE = {}
 BRANDED_POSTER_CACHE = {}
 BRANDED_COVER_ID_CACHE = {}
+STREAM_LINK_CACHE = {}
+STREAM_GEN_LOCKS = {}
+POP_TOKENS = {}
+POP_TOKENS_LOCK = threading.Lock()
 EXTRA_URI_CACHE = {"uris": None, "ts": 0}
 ASYNC_URI_CACHE = {"uris": None, "ts": 0}
 CONFIG_CACHE = {"data": None, "ts": 0}
@@ -232,7 +237,7 @@ def sort_files_year_title(files_list):
 @web.before_request
 def capture_live_host():
     try:
-        if request.path.startswith("/poster/") or request.path in ("/tutorial_video", "/site_logo", "/api/welcome_audio", "/ping", "/health", "/uptime"):
+        if request.path.startswith("/poster/") or request.path.startswith("/stream/") or request.path in ("/tutorial_video", "/site_logo", "/api/welcome_audio", "/ping", "/health", "/uptime"):
             return
         host = request.headers.get("X-Forwarded-Host") or request.host
         if host and "127.0.0.1" not in host and "localhost" not in host:
@@ -279,12 +284,14 @@ async def ensure_db_indexes():
         await files_col.create_index([("year", -1), ("name", 1)])
         await upcoming_col.create_index([("scheduled", 1), ("published", 1), ("publish_at", 1)])
         await requests_col.create_index([("created_at", -1)])
+        await stream_links_col.create_index("file_id", unique=True)
+        await pop_ads_col.create_index([("_id", -1)])
     except: pass
 
 async def get_db():
     global db_client, db, users_col, files_col, cats_col, langs_col, pkgs_col, links_col, config_col
     global channels_col, coupons_col, mongos_col, tasks_col, titles_col, auto_channels_col, promotions_col, zone_ids_col, upcoming_col
-    global posters_col, short_links_col, tutorials_col, requests_col
+    global posters_col, short_links_col, tutorials_col, requests_col, pop_ads_col, stream_links_col
     if db_client is None:
         db_client = AsyncIOMotorClient(MONGO_URI, serverSelectionTimeoutMS=8000, connectTimeoutMS=6000, maxPoolSize=50); db = db_client["NewBot"]
         users_col, files_col, cats_col, langs_col = db["users"], db["files"], db["categories"], db["languages"]
@@ -294,6 +301,7 @@ async def get_db():
         auto_channels_col, promotions_col, zone_ids_col, upcoming_col = db["auto_channels"], db["promotions"], db["zone_ids"], db["upcoming"]
         posters_col, short_links_col, tutorials_col = db["posters"], db["short_links"], db["tutorials"]
         requests_col = db["movie_requests"]
+        pop_ads_col, stream_links_col = db["pop_ads"], db["stream_links"]
         asyncio.create_task(ensure_db_indexes())
     return db
 
@@ -318,7 +326,9 @@ async def get_config(use_cache=True):
             "premium_vid_coin": 50, "vid_relock_sec": 60, "vid_relock_min": 0, "spin_coin_min": 10, "spin_coin_max": 50,
             "task_coin": 20, "spin_limit": 5, "task_limit": 5, "autopost_channel": None,
             "autopost_minute": 0, "autopost_channel_idx": 0, "tutorial_vid": None,
-            "rec_group_link": "", "cache_ver": time.time(),
+            "rec_group_link": "", "log_channel": None,
+            "pop_time_min": 2, "pop_coin": 50, "pop_stop_sec": 30,
+            "cache_ver": time.time(),
             "marquee_text": "VLC Player অথবা MX Player দিয়ে চালিয়ে দেখুন। ✅ সাউন্ড/অডিও সমস্যা হলে ভিডিওটি ডাউনলোড করে দেখুন।"
         }
         await config_col.insert_one(conf)
@@ -927,7 +937,7 @@ def _persist_non_video_sync(fid, f_id_send):
     except:
         pass
 
-def send_video_with_cover_sync(uid, f_id_send, cap_html, protect, file_doc, brand_name=""):
+def send_video_with_cover_sync(uid, f_id_send, cap_html, protect, file_doc, brand_name="", reply_markup_dict=None):
     if not BOT_TOKEN or not file_doc or f_id_send in NON_VIDEO_FILE_IDS:
         return None
     if f_id_send in (file_doc.get("non_video_fids") or []):
@@ -951,6 +961,8 @@ def send_video_with_cover_sync(uid, f_id_send, cap_html, protect, file_doc, bran
             "supports_streaming": True,
             "protect_content": bool(protect)
         }
+        if reply_markup_dict:
+            payload["reply_markup"] = reply_markup_dict
         r = sess.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo", json=payload, timeout=10).json()
         if r.get("ok") and r.get("result", {}).get("message_id"):
             return r["result"]["message_id"], False
@@ -973,6 +985,8 @@ def send_video_with_cover_sync(uid, f_id_send, cap_html, protect, file_doc, bran
             "supports_streaming": "true",
             "protect_content": "true" if protect else "false"
         }
+        if reply_markup_dict:
+            data["reply_markup"] = json.dumps(reply_markup_dict)
         files = {"cover": (f"cover.{ext}", raw_b, mime_t)}
         r = sess.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo", data=data, files=files, timeout=12).json()
         if r.get("ok") and r.get("result", {}).get("message_id"):
@@ -1040,19 +1054,22 @@ def send_video_with_cover_sync(uid, f_id_send, cap_html, protect, file_doc, bran
             pass
     return None
 
-def send_document_fast_sync(uid, f_id_send, cap_html, protect):
+def send_document_fast_sync(uid, f_id_send, cap_html, protect, reply_markup_dict=None):
     if not BOT_TOKEN:
         return None
     try:
+        payload = {
+            "chat_id": uid,
+            "document": f_id_send,
+            "caption": cap_html,
+            "parse_mode": "HTML",
+            "protect_content": bool(protect)
+        }
+        if reply_markup_dict:
+            payload["reply_markup"] = reply_markup_dict
         r = get_tg_http().post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
-            json={
-                "chat_id": uid,
-                "document": f_id_send,
-                "caption": cap_html,
-                "parse_mode": "HTML",
-                "protect_content": bool(protect)
-            },
+            json=payload,
             timeout=10
         ).json()
         if r.get("ok") and r.get("result", {}).get("message_id"):
@@ -1338,8 +1355,9 @@ async def background_tasks():
                     print(f"AutoChannel Post Error ({c_id}): {e}", flush=True)
         except Exception as e:
             print("BG Task Error:", e, flush=True)
-            # ==========================================
-# 4. HELPER BUILDERS (100% DYNAMIC MONGODB)
+
+# ==========================================
+# 4. HELPER BUILDERS & STREAM LINK GENERATOR (LOG CHANNEL + 10 PLAYERS)
 # ==========================================
 QUALITIES = ["360p", "480p", "720p", "1080p", "4K", "HDRip"]
 
@@ -1530,6 +1548,75 @@ def get_file_protect_flag(config, file_doc=None):
         return bool(config["frotect_media"])
     return bool(config.get("frotect", False))
 
+async def ensure_stream_link_for_file(client, f_id_send, title, config):
+    log_ch = config.get("log_channel")
+    if not log_ch or not f_id_send:
+        return None
+    await get_db()
+    target_chat = str(parse_chat_target(log_ch))
+    cached = STREAM_LINK_CACHE.get(f_id_send)
+    if cached and str(cached.get("log_chat_id")) == target_chat and cached.get("log_msg_id"):
+        return cached["_id"]
+
+    lock = STREAM_GEN_LOCKS.setdefault(f_id_send, asyncio.Lock())
+    async with lock:
+        cached = STREAM_LINK_CACHE.get(f_id_send)
+        if cached and str(cached.get("log_chat_id")) == target_chat and cached.get("log_msg_id"):
+            return cached["_id"]
+
+        existing = await stream_links_col.find_one({"file_id": f_id_send})
+        if existing and str(existing.get("log_chat_id")) == target_chat and existing.get("log_msg_id"):
+            STREAM_LINK_CACHE[f_id_send] = existing
+            return existing["_id"]
+
+        try:
+            log_msg = await client.send_cached_media(
+                chat_id=parse_chat_target(log_ch),
+                file_id=f_id_send,
+                caption=f"🎬 **{title}**\n🆔 `{f_id_send[:24]}`"
+            )
+            media = log_msg.video or log_msg.document or log_msg.audio or log_msg.animation
+            f_size = int(getattr(media, "file_size", 0) or 0)
+            m_type = getattr(media, "mime_type", None) or "video/mp4"
+            f_name = getattr(media, "file_name", None) or f"{re.sub(r'[^A-Za-z0-9._-]+', '_', str(title or 'video'))[:40]}.mp4"
+            f_uniq = getattr(media, "file_unique_id", "") or ""
+            code = existing["_id"] if existing else ''.join(random.choices(string.ascii_letters + string.digits, k=10))
+            doc = {
+                "_id": code,
+                "file_id": f_id_send,
+                "file_unique_id": f_uniq,
+                "log_chat_id": target_chat,
+                "log_msg_id": int(log_msg.id),
+                "title": str(title or "Video"),
+                "file_name": f_name,
+                "file_size": f_size,
+                "mime_type": m_type,
+                "created_at": datetime.utcnow().isoformat() + "Z"
+            }
+            await stream_links_col.update_one({"file_id": f_id_send}, {"$set": doc}, upsert=True)
+            if len(STREAM_LINK_CACHE) >= 3000:
+                STREAM_LINK_CACHE.clear()
+            STREAM_LINK_CACHE[f_id_send] = doc
+            return code
+        except Exception as e:
+            print(f"Log Channel Stream Link Error ({log_ch}): {e}", flush=True)
+            return existing["_id"] if existing else None
+
+def build_stream_players_markup(stream_code, live_url):
+    if not stream_code:
+        return None, None
+    base = (live_url or get_live_web_url()).rstrip("/")
+    rows = [
+        [("🎬 VLC Player", f"{base}/play/vlc/{stream_code}"), ("📱 MX Player", f"{base}/play/mx/{stream_code}")],
+        [("▶️ PlayIt", f"{base}/play/playit/{stream_code}"), ("🖼️ Google Photos", f"{base}/play/gphotos/{stream_code}")],
+        [("🎥 KMPlayer", f"{base}/play/kmplayer/{stream_code}"), ("🌟 Nova Player", f"{base}/play/nova/{stream_code}")],
+        [("⚡ SPlayer", f"{base}/play/splayer/{stream_code}"), ("🎞️ XPlayer", f"{base}/play/xplayer/{stream_code}")],
+        [("🎧 nPlayer", f"{base}/play/nplayer/{stream_code}"), ("📺 Kodi / Web HD", f"{base}/watch/{stream_code}")]
+    ]
+    pyro_kb = InlineKeyboardMarkup([[InlineKeyboardButton(lbl, url=u) for lbl, u in r] for r in rows])
+    api_dict = {"inline_keyboard": [[{"text": lbl, "url": u} for lbl, u in r] for r in rows]}
+    return pyro_kb, api_dict
+
 async def deliver_cached_file(client, uid, f_id_send, title, config, file_doc=None):
     try:
         dt = config.get("auto_del_time", 0)
@@ -1545,19 +1632,26 @@ async def deliver_cached_file(client, uid, f_id_send, title, config, file_doc=No
                 cap += f"\n⚠️ {warn_txt}"
                 cap_html += f"\n⚠️ {html.escape(str(warn_txt))}"
 
+        live_url = get_live_web_url(config)
+        stream_code = await ensure_stream_link_for_file(client, f_id_send, title, config)
+        pyro_markup, api_markup = build_stream_players_markup(stream_code, live_url)
+        if stream_code:
+            cap += "\n\n📡 **নিচের যেকোনো হাই-কোয়ালিটি প্লেয়ারে সরাসরি স্ট্রিম করুন:**"
+            cap_html += "\n\n📡 <b>নিচের যেকোনো হাই-কোয়ালিটি প্লেয়ারে সরাসরি স্ট্রিম করুন:</b>"
+
         protect = get_file_protect_flag(config, file_doc)
         sent_msg_id = None
         is_non_vid = (f_id_send in NON_VIDEO_FILE_IDS) or (file_doc and f_id_send in (file_doc.get("non_video_fids") or []))
 
         if file_doc and BOT_TOKEN and not is_non_vid:
             sent_msg_id = await asyncio.to_thread(
-                send_video_with_cover_sync, uid, f_id_send, cap_html, protect, file_doc, config.get("brand_name", "")
+                send_video_with_cover_sync, uid, f_id_send, cap_html, protect, file_doc, config.get("brand_name", ""), api_markup
             )
             is_non_vid = (f_id_send in NON_VIDEO_FILE_IDS)
 
         if not sent_msg_id and is_non_vid and BOT_TOKEN:
             sent_msg_id = await asyncio.to_thread(
-                send_document_fast_sync, uid, f_id_send, cap_html, protect
+                send_document_fast_sync, uid, f_id_send, cap_html, protect, api_markup
             )
 
         if not sent_msg_id:
@@ -1565,7 +1659,8 @@ async def deliver_cached_file(client, uid, f_id_send, title, config, file_doc=No
                 chat_id=uid,
                 file_id=f_id_send,
                 caption=cap,
-                protect_content=protect
+                protect_content=protect,
+                reply_markup=pyro_markup
             )
             sent_msg_id = sm.id
 
@@ -1575,9 +1670,8 @@ async def deliver_cached_file(client, uid, f_id_send, title, config, file_doc=No
     except Exception as e:
         await client.send_message(uid, f"❌ ফাইল পাঠাতে সমস্যা হয়েছে! {e}")
         return False
-
-# ==========================================
-# 5. BOT COMMANDS (START + STATS + UPTIME + PROTECT SPLIT + STRICT AD + BLUR + BRAND + TUTORIALS)
+        # ==========================================
+# 5. BOT COMMANDS (START + STATS + UPTIME + LOG + POPANDER + TUTORIALS)
 # ==========================================
 @app.on_message(filters.command("cancel", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_cancel(c, m): admin_steps.pop(m.from_user.id, None); await m.reply("✅ প্রসেস বাতিল করা হয়েছে!")
@@ -1598,12 +1692,15 @@ async def cmd_uptime(c, m):
         f"⚡ Last Ping: `{last_ago}s ago` (`{UPTIME_STATS['last_ms']} ms`)\n"
         f"🌐 Monitor URL: `{get_live_web_url()}/ping`"
     )
+
 @app.on_message(filters.command("cmd", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_list(c, m):
     part1 = """🛠 **সকল কমান্ড ও ব্যবহারের উদাহরণ (পর্ব ১/২):**
 💡 _কমান্ডে ক্লিক করলে সরাসরি বটে রান হবে, আর কোড বক্সে ক্লিক করলে কপি হবে!_
 
-🎬 **Movies, Series, Scheduled Upcoming, Protect & Brand:**
+🎬 **Movies, Series, Stream Log Channel, Scheduled Upcoming & Brand:**
+• /log — স্ট্রিমিংয়ের জন্য লগ চ্যানেল সেট (VLC/MX/PlayIt/Web HD)
+  কপি: `/log -100123456789` | রিমুভ: `/dellog`
 • /movies — নতুন মুভি এড (আনলিমিটেড ক্যাটাগরি + ডুপ্লিকেট চেক)
   কপি: `/movies NAME RRR 2024`
 • /editemovies — মুভি এডিট (কপি: `/editemovies RRR`)
@@ -1635,20 +1732,25 @@ async def cmd_list(c, m):
 
     part2 = """🛠 **সকল কমান্ড ও ব্যবহারের উদাহরণ (পর্ব ২/২):**
 
+⏰ **Profile Timer Coin (Popunder + Multi Banner Ads):**
+• /popander — আনলিমিটেড Popunder / Banner Ad কোড বা লিংক এড
+  কপি: `/popander` (তারপর `<script>...</script>` বা লিংক দিন) | ডিলিট: `/delpopander`
+• /poptime — কত মিনিট পর কয়েন পাবে সেট (কপি: `/poptime 2`)
+• /popcoine — টাইমার শেষ হলে কত কয়েন পাবে সেট (কপি: `/popcoine 50`)
+• /setstop — কত সেকেন্ড পরপর টাইমার দাঁড়িয়ে যাবে (কপি: `/setstop 30`)
+
 💰 **Ad Browser, Strict Ad, Wait Time, Monetag, Steps, Redeem & Telegram Tasks:**
 • /brouser — ডাইরেক্ট লিংক অ্যাড কোথায় চালু হবে সিলেক্ট (Chrome Tab / Default Browser / Personal Browser)
 • /strictad — অ্যাড শেষ না করে ব্যাক দিলে কিছু পাবে না (`on` / `off`)
   কপি: `/strictad on`
-• /regwait — রেগুলার ডাইরেক্ট অ্যাডের সময় (সেকেন্ড)
-  কপি: `/regwait 10` অথবা `/regwait 5-15`
+• /regwait — রেগুলার ডাইরেক্ট অ্যাডের সময় (কপি: `/regwait 10` বা `/regwait 5-15`)
 • /prparadd — প্রিমিয়াম ডাইরেক্ট অ্যাডের সময় (কপি: `/prparadd 10`)
 • /taskwait — স্পিন ও টাস্ক ডাইরেক্ট অ্যাডের সময় (কপি: `/taskwait 10`)
 • /monetagwait — Monetag অ্যাডের ন্যূনতম দেখার সময় (কপি: `/monetagwait 4`)
 • /addzoonid — Monetag Zone ID এড (কপি: `/addzoonid 12242829`) | /deletezoonid
 • /addlink — Adsterra / Direct Link এড (কপি: `/addlink https://example.com`) | /delink
 • /prstep (কপি: `/prstep 2`) | /regstep (কপি: `/regstep 2`) | /taskstep (কপি: `/taskstep 2`)
-• /tgtask — টেলিগ্রাম চ্যানেল/গ্রুপ জয়েন টাস্ক (বট অ্যাডমিন থাকতে হবে)
-  কপি: `/tgtask -100123456789 50` | ডিলিট: `/deltgtask`
+• /tgtask — টেলিগ্রাম চ্যানেল/গ্রুপ জয়েন টাস্ক (কপি: `/tgtask -100123456789 50`) | /deltgtask
 • /addtask — কাস্টম টাস্ক (কপি: `/addtask Join | https://t.me/ch | 50`)
 • /addzonetask (কপি: `/addzonetask Monetag | 12242829 | 30`) | /addlinktask | /deltask
 • /addredeem (কপি: `/addredeem 1day 10 VIP10`) | /allred (কপি: `/allred 100 10-50`)
@@ -1667,15 +1769,15 @@ async def cmd_list(c, m):
 • /brodcast | /cnlbdcst | /autodel | /addadmin | /mongo | /delmongo | /mongostats | /addfile | /delfile | /delall | /vidtitel | /deltitel | /auto | /auto2 | /promot | /delpromot"""
 
     kb1 = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📡 /log", callback_data="cmdrun_log"), InlineKeyboardButton("⏰ /popander", callback_data="cmdrun_popander")],
         [InlineKeyboardButton("🎬 /movies", callback_data="cmdrun_movies"), InlineKeyboardButton("📺 /addseries", callback_data="cmdrun_addseries")],
         [InlineKeyboardButton("✏️ /editemovies", callback_data="cmdrun_editemovies"), InlineKeyboardButton("✏️ /editeseries", callback_data="cmdrun_editeseries")],
-        [InlineKeyboardButton("📂 /setcategory", callback_data="cmdrun_setcategory"), InlineKeyboardButton("🌐 /setlanguage", callback_data="cmdrun_setlanguage")],
-        [InlineKeyboardButton("📅 /addupcoming", callback_data="cmdrun_addupcoming"), InlineKeyboardButton("❌ /cancel", callback_data="cmdrun_cancel")]
+        [InlineKeyboardButton("📂 /setcategory", callback_data="cmdrun_setcategory"), InlineKeyboardButton("📅 /addupcoming", callback_data="cmdrun_addupcoming")]
     ])
     kb2 = InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 /stats", callback_data="cmdrun_stats"), InlineKeyboardButton("🤖 /uptime", callback_data="cmdrun_uptime")],
         [InlineKeyboardButton("🌐 /brouser", callback_data="cmdrun_brouser"), InlineKeyboardButton("🆔 /addzoonid", callback_data="cmdrun_addzoonid")],
-        [InlineKeyboardButton("💎 /Premiumuserlist", callback_data="cmdrun_premiumuserlist"), InlineKeyboardButton("🗄 /mongostats", callback_data="cmdrun_mongostats")]
+        [InlineKeyboardButton("💎 /Premiumuserlist", callback_data="cmdrun_premiumuserlist"), InlineKeyboardButton("❌ /cancel", callback_data="cmdrun_cancel")]
     ])
     await m.reply(part1, reply_markup=kb1)
     await m.reply(part2, reply_markup=kb2)
@@ -1690,6 +1792,7 @@ async def cmdrun_cb(c, q):
         async def reply(self, *a, **k): return await c.send_message(q.from_user.id, *a, **k)
     fm = FakeCmdMsg(q.from_user, f"/{act}")
     dispatch = {
+        "log": cmd_log, "popander": cmd_popander,
         "movies": cmd_movies, "addseries": cmd_addseries, "editemovies": cmd_edit_movies,
         "editeseries": cmd_edit_series, "setcategory": cmd_setcategory, "setlanguage": cmd_setlanguage,
         "addupcoming": cmd_addupcoming, "brouser": cmd_brouser, "addzoonid": cmd_addzoonid, "stats": cmd_stats,
@@ -1754,6 +1857,8 @@ async def cmd_stats(c, m):
         await get_db(); conf = await get_config(); live_url = get_live_web_url(conf)
         tu = await users_col.count_documents({})
         pu = await users_col.count_documents({"premium_until": {"$gt": datetime.now()}})
+        pop_cnt = await pop_ads_col.count_documents({})
+        strm_cnt = await stream_links_col.count_documents({})
         dbs = await get_extra_dbs_async(); tf = 0
         for d in dbs:
             try: tf += await d["files"].count_documents({})
@@ -1764,7 +1869,9 @@ async def cmd_stats(c, m):
             f"📊 **Bot Statistics:**\n\n"
             f"👥 Total Users: `{tu}`\n🎬 Total Movies/Series: `{tf}`\n"
             f"💎 Premium Users: `{pu}`\n👤 Regular Users: `{max(0, tu - pu)}`\n"
-            f"🗄 MongoDBs: `{len(dbs)}`\n"
+            f"🗄 MongoDBs: `{len(dbs)}` | 📡 Stream Links: `{strm_cnt}`\n"
+            f"📢 Log Channel: `{conf.get('log_channel') or 'Not Set'}`\n"
+            f"⏰ Timer Coin: `{conf.get('pop_time_min', 2)}m` | 🪙 `{conf.get('pop_coin', 50)}C` | ⏸ Stop: `{conf.get('pop_stop_sec', 30)}s` | Codes: `{pop_cnt}`\n"
             f"🔒 Protect Movie/Series: `{'ON' if pm else 'OFF'}` | 🔞 Protect 18+: `{'ON' if pa else 'OFF'}`\n"
             f"🌐 Ad Browser: `{_ad_browser_label(conf.get('ad_browser', 'inapp'))}`\n"
             f"⏳ File Loading: `{conf.get('file_load_sec', 10)}s` (`{'Wait' if conf.get('file_load_wait') else 'Live'}`)\n"
@@ -1775,6 +1882,7 @@ async def cmd_stats(c, m):
         )
     except Exception as e:
         await m.reply(f"❌ Stats Error: `{e}`")
+
 SIMPLE_CONF = {
     "name": ("site_name", "str", "/name Moviee Link"),
     "setnotice": ("marquee_text", "str", "/setnotice নতুন মুভি পেতে চ্যানেলে জয়েন করুন"),
@@ -1794,7 +1902,10 @@ SIMPLE_CONF = {
     "autex": ("autodel_text", "str", "/autex ভিডিওটি ১০ মিনিট পর ডিলিট হবে।"),
     "prparadd": ("prem_vid_wait", "int", "/prparadd 10"),
     "taskwait": ("task_wait_sec", "int", "/taskwait 10"),
-    "monetagwait": ("monetag_wait", "int", "/monetagwait 4")
+    "monetagwait": ("monetag_wait", "int", "/monetagwait 4"),
+    "popcoine": ("pop_coin", "int", "/popcoine 50"),
+    "popcoin": ("pop_coin", "int", "/popcoin 50"),
+    "setstop": ("pop_stop_sec", "int", "/setstop 30")
 }
 
 @app.on_message(filters.command(["loadtime", "loadingtime", "fileload"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
@@ -1821,6 +1932,37 @@ async def cmd_loadtime(c, m):
         return await m.reply("✅ ফাইল লোডিং এনিমেশন `0s` (বন্ধ) করা হয়েছে — ফাইল সরাসরি পাঠানো হবে!")
     mode_txt = "পুরো সময় লোডিং শেষে ফাইল পাঠাবে (Strict Wait)" if strict_w else "ফাইল পাঠানোর সাথে সাথে লাইভ কাউন্টডাউন দেখাবে"
     await m.reply(f"✅ **ফাইল লোডিং সময় সেট হয়েছে:** `{sec}s`\n⚙️ মোড: _{mode_txt}_")
+
+@app.on_message(filters.command("poptime", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
+async def cmd_poptime(c, m):
+    await get_db()
+    parts = m.text.split(None, 1)
+    if len(parts) < 2:
+        conf = await get_config()
+        return await m.reply(
+            f"⏰ **বর্তমান Timer Coin সময়:** `{conf.get('pop_time_min', 2)}` মিনিট (`{int(float(conf.get('pop_time_min', 2)) * 60)}s`)\n\n"
+            f"**সেট করার নিয়ম ও উদাহরণ:**\n"
+            f"• `/poptime 2` — ২ মিনিট পর কয়েন পাবে\n"
+            f"• `/poptime 1.5` — ১.৫ মিনিট (৯০ সেকেন্ড) পর কয়েন পাবে\n"
+            f"• `/poptime 45s` — সরাসরি ৪৫ সেকেন্ড সেট করতে"
+        )
+    raw = parts[1].strip().lower()
+    try:
+        if raw.endswith("s"):
+            sec_val = max(5, int(re.sub(r"[^0-9]", "", raw)))
+            mins = round(sec_val / 60.0, 2)
+        else:
+            mins = float(re.sub(r"[^0-9.]", "", raw))
+            if mins <= 0:
+                return await m.reply("❌ মিনিট অবশ্যই `0` এর বেশি হতে হবে! উদাহরণ: `/poptime 2`")
+            if mins.is_integer():
+                mins = int(mins)
+        await config_col.update_one({"_id": "settings"}, {"$set": {"pop_time_min": mins}}, upsert=True)
+        invalidate_home_cache()
+        total_sec = max(5, int(round(float(mins) * 60)))
+        await m.reply(f"✅ **Timer Coin সময় সেট হয়েছে:** `{mins}` মিনিট (`{total_sec}` সেকেন্ড)")
+    except:
+        await m.reply("❌ সঠিক সংখ্যা দিন! উদাহরণ: `/poptime 2` অথবা `/poptime 1.5`")
 
 @app.on_message(filters.command(list(SIMPLE_CONF.keys()) + ["delrelocktime", "deltex", "refbonous", "refbonousoff", "frotect", "frotectmedia", "frotectmovie", "frotectadult", "frotect18", "strictad", "regwait", "blar", "blur", "brand", "delbrand"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_simple_config(c, m):
@@ -1886,10 +2028,15 @@ async def cmd_simple_config(c, m):
         if tp == "int" and cmd in ("prstep", "regstep", "taskstep") and val < 1: val = 1
         if tp == "int" and cmd in ("prparadd", "taskwait") and val < 1: val = 1
         if tp == "int" and cmd == "monetagwait" and val < 0: val = 0
+        if tp == "int" and cmd == "setstop" and val < 0: val = 0
+        if tp == "int" and cmd in ("popcoine", "popcoin") and val < 1: val = 1
         await config_col.update_one({"_id": "settings"}, {"$set": {k: val}}, upsert=True); invalidate_home_cache()
         if cmd == "relocktime":
             extra = " (প্রতি বাটন ক্লিকে অ্যাড আসবে)" if val == 0 else f" ({val} সেকেন্ড পর আবার লক হবে)"
             return await m.reply(f"✅ Relock Time সেট হয়েছে: `{val}` সেকেন্ড{extra}")
+        if cmd == "setstop":
+            stxt = " (টাইমার আর দাঁড়াবে না — বিরতিহীন চলবে)" if val == 0 else f" (প্রতি `{val}` সেকেন্ড পরপর টাইমার দাঁড়িয়ে যাবে ও ক্লিকে পুনরায় চালু হবে)"
+            return await m.reply(f"✅ **Popunder Timer Pause সেট হয়েছে:** `{val}` সেকেন্ড{stxt}")
         await m.reply(f"✅ সেট হয়েছে: **{k}** = `{val}`")
     except: await m.reply(f"❌ ভুল ইনপুট! উদাহরণ:\n`{ex}`")
 
@@ -2295,6 +2442,7 @@ async def start_cmd(client, message):
         print("Start Error:", e, flush=True); traceback.print_exc()
         try: await message.reply(f"⚠️ Start Error: `{e}`")
         except: pass
+
 @app.on_callback_query(filters.regex("check_join") & unique_cb)
 async def check_join_cb(c, q):
     await get_db()
@@ -2326,8 +2474,122 @@ async def reqdone_cb(c, q):
         await q.answer(f"Error: {e}", show_alert=True)
 
 # ==========================================
-# 6. CATEGORY, LANGUAGE, SCHEDULED & SIMPLE UPCOMING, ZONE ID, REDEEM, PREMIUM, TG TASK
+# 6. CATEGORY, LANGUAGE, LOG CHANNEL, POPANDER, UPCOMING, ZONE ID, REDEEM, PREMIUM, TG TASK
 # ==========================================
+async def verify_and_save_log_channel(c, m, raw_target):
+    target = parse_chat_target(raw_target)
+    try:
+        chat = await c.get_chat(target)
+        me_mem = await c.get_chat_member(chat.id, "me")
+        if me_mem.status not in (enums.ChatMemberStatus.ADMINISTRATOR, enums.ChatMemberStatus.OWNER):
+            return await m.reply(f"❌ বট **{getattr(chat, 'title', chat.id)}** (`{chat.id}`) চ্যানেলে Admin নয়! আগে বটকে Admin বানিয়ে তারপর `/log` দিন।")
+        real_id = str(chat.id)
+        ch_title = getattr(chat, "title", None) or real_id
+        await get_db()
+        await config_col.update_one({"_id": "settings"}, {"$set": {"log_channel": real_id}}, upsert=True)
+        invalidate_home_cache()
+        await m.reply(
+            f"✅ **Stream Log Channel সেট হয়েছে!**\n\n"
+            f"📢 চ্যানেল: **{ch_title}**\n"
+            f"🆔 Channel ID: `{real_id}`\n\n"
+            f"🎬 এখন থেকে ইউজারকে পাঠানো প্রতিটি ফাইলের নিচে **১০টি হাই-কোয়ালিটি স্ট্রিম প্লেয়ার (VLC, MX Player, PlayIt, Google Photos, KMPlayer, Nova, SPlayer, XPlayer, nPlayer, Kodi/Web HD)** এর লিংক থাকবে!\n"
+            f"♻️ এবং একই ফাইল একবার লগ চ্যানেলে গেলে আর দ্বিতীয়বার ডুপ্লিকেট যাবে না।"
+        )
+    except Exception as e:
+        await m.reply(f"❌ লগ চ্যানেল ভেরিফাই করা যায়নি (`{raw_target}`)!\nবটকে ওই চ্যানেলে Admin দিন অথবা সঠিক Channel ID দিন।\nError: `{e}`")
+
+@app.on_message(filters.command(["log", "setlog"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
+async def cmd_log(c, m):
+    clean = re.sub(r"^/(?:log|setlog)(?:@\w+)?\s*", "", m.text, count=1, flags=re.IGNORECASE).strip()
+    if not clean:
+        await get_db(); conf = await get_config()
+        admin_steps[m.from_user.id] = {"step": "log_channel_wait"}
+        return await m.reply(
+            f"📡 **বর্তমান Log Channel:** `{conf.get('log_channel') or 'Not Set'}`\n\n"
+            f"নতুন **Log Channel ID** (বা `@username`) পাঠান:\n"
+            f"উদাহরণ: `-1001234567890`\n"
+            f"_(অবশ্যই বটকে ওই চ্যানেলে Admin রাখতে হবে! রিমুভ করতে `/dellog`)_"
+        )
+    await verify_and_save_log_channel(c, m, clean)
+
+@app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("log_channel_wait") & ~filters.regex(r"^/") & unique_msg)
+async def handle_log_channel_wait(c, m):
+    admin_steps.pop(m.from_user.id, None)
+    await verify_and_save_log_channel(c, m, m.text.strip())
+
+@app.on_message(filters.command("dellog", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
+async def cmd_dellog(c, m):
+    await get_db()
+    await config_col.update_one({"_id": "settings"}, {"$set": {"log_channel": None}}, upsert=True)
+    invalidate_home_cache()
+    await m.reply("✅ Stream Log Channel রিমুভ করা হয়েছে!")
+
+async def _save_pop_ad_code(m, raw_code):
+    code = (raw_code or "").strip()
+    if not code:
+        return await m.reply("❌ খালি কোড সেভ করা যাবে না! কোনো `<script>...</script>`, ব্যানার HTML, অথবা URL (`https://...`) পাঠান।")
+    await get_db()
+    is_url = bool(re.match(r"^https?://\S+$", code, re.IGNORECASE))
+    is_script = ("<script" in code.lower())
+    kind = "url" if is_url else ("popscript" if is_script and not any(x in code.lower() for x in ("<iframe", "<img", "<ins", "<a ")) else "html")
+    await pop_ads_col.insert_one({
+        "code": code,
+        "kind": kind,
+        "created_at": datetime.utcnow().isoformat() + "Z"
+    })
+    cnt = await pop_ads_col.count_documents({})
+    invalidate_home_cache()
+    await m.reply(
+        f"✅ **Popunder / Banner Ad কোড সেভ হয়েছে!** (মোট: `{cnt}` টি)\n"
+        f"🔰 ধরন: `{kind.upper()}`\n\n"
+        f"➕ আরও অ্যাড কোড যোগ করতে `/popander` দিন | 🗑 ডিলিট করতে `/delpopander`"
+    )
+
+@app.on_message(filters.command(["popander", "popunder"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
+async def cmd_popander(c, m):
+    clean = re.sub(r"^/(?:popander|popunder)(?:@\w+)?\s*", "", m.text, count=1, flags=re.IGNORECASE).strip()
+    if not clean and m.reply_to_message and m.reply_to_message.text:
+        clean = m.reply_to_message.text.strip()
+    if clean:
+        return await _save_pop_ad_code(m, clean)
+    admin_steps[m.from_user.id] = {"step": "pop_code_wait"}
+    await get_db(); cnt = await pop_ads_col.count_documents({})
+    await m.reply(
+        f"⏰ **Popunder / Banner Ad Code এড করুন** (বর্তমানে সেভ আছে: `{cnt}` টি):\n\n"
+        f"এখন আপনার **Popunder বা Banner Ad কোড** (`<script>...</script>`, `<iframe ...>`, HTML কোড, অথবা Direct Popunder URL `https://...`) মেসেজ করে পাঠান:\n"
+        f"_(আনলিমিটেড কোড একের পর এক অ্যাড করতে পারবেন! বাতিল করতে `/cancel`)_"
+    )
+
+@app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("pop_code_wait") & ~filters.regex(r"^/") & unique_msg)
+async def handle_pop_code_wait(c, m):
+    admin_steps.pop(m.from_user.id, None)
+    await _save_pop_ad_code(m, m.text)
+
+@app.on_message(filters.command(["delpopander", "delpopunder"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
+async def cmd_delpopander(c, m):
+    await get_db()
+    items = await pop_ads_col.find().sort("_id", -1).to_list(100)
+    if not items:
+        return await m.reply("❌ কোনো Popunder / Banner Ad কোড সেভ করা নেই! এড করতে `/popander` দিন।")
+    btns = []
+    for i, it in enumerate(items, 1):
+        prev = re.sub(r"\s+", " ", str(it.get("code", ""))).strip()[:26]
+        btns.append([InlineKeyboardButton(f"❌ #{i} [{it.get('kind','html').upper()}] {prev}", callback_data=f"delpop_{it['_id']}")])
+    btns.append([InlineKeyboardButton("🗑 Delete All Pop/Banner Ads", callback_data="delpop_ALL")])
+    await m.reply(f"🗑 ডিলিট করতে কোডে ক্লিক করুন (মোট {len(items)} টি):", reply_markup=InlineKeyboardMarkup(btns))
+
+@app.on_callback_query(filters.regex(r"^delpop_") & filters.user(ADMIN_ID) & unique_cb)
+async def delpop_cb(c, q):
+    await get_db()
+    val = q.data.split("_", 1)[1]
+    if val == "ALL":
+        await pop_ads_col.delete_many({})
+        invalidate_home_cache()
+        return await q.message.edit_text("✅ সব Popunder ও Banner Ad কোড ডিলিট হয়েছে!")
+    await pop_ads_col.delete_one({"_id": ObjectId(val)})
+    invalidate_home_cache()
+    await q.message.edit_text("✅ Popunder / Banner Ad কোড ডিলিট হয়েছে!")
+
 @app.on_message(filters.command("setcategory", case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
 async def cmd_setcategory(c, m):
     parts = m.text.split(None, 1)
@@ -4501,6 +4763,8 @@ async def cmd_legacy_router(c, m):
             for d in await get_extra_dbs_async():
                 await d["files"].delete_many({})
                 await d["posters"].delete_many({})
+            await stream_links_col.delete_many({})
+            STREAM_LINK_CACHE.clear()
             POSTER_CACHE.clear()
             invalidate_home_cache()
             return await m.reply("✅ সব ফাইল ডিলিট হয়েছে!")
@@ -4951,8 +5215,8 @@ async def group_auto_search_handler(c, m):
         await m.reply(txt, reply_markup=kb)
     except Exception as e:
         print("Group Search Error:", e, flush=True)
-# ==========================================
-# 10. FLASK WEB API & MONGODB POSTER HOSTING + UPTIME + SEARCH HISTORY + AVATAR + STRICT AD
+        # ==========================================
+# 10. FLASK WEB API, STREAMING SERVER (10 PLAYERS), POPUNDER TIMER COIN & SHORTENER GATE
 # ==========================================
 @web.route('/ping')
 @web.route('/health')
@@ -5164,24 +5428,18 @@ def serve_tutorial_video():
         m = re.search(r"bytes=(\d+)-(\d*)", range_header)
         if m:
             byte1 = int(m.group(1))
-            if m.group(2):
-                byte2 = int(m.group(2))
-        if byte2 is None or byte2 >= file_size:
-            byte2 = file_size - 1
-        if byte1 >= file_size:
-            return Response(status=416, headers={"Content-Range": f"bytes */{file_size}"})
+            if m.group(2): byte2 = int(m.group(2))
+        if byte2 is None or byte2 >= file_size: byte2 = file_size - 1
+        if byte1 >= file_size: return Response(status=416, headers={"Content-Range": f"bytes */{file_size}"})
         length = byte2 - byte1 + 1
 
         def generate_range():
             with open(cache_path, "rb") as f:
-                f.seek(byte1)
-                remaining = length
-                while remaining > 0:
-                    chunk = f.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
+                f.seek(byte1); rem = length
+                while rem > 0:
+                    ch = f.read(min(65536, rem))
+                    if not ch: break
+                    rem -= len(ch); yield ch
 
         rv = Response(generate_range(), 206, mimetype="video/mp4", direct_passthrough=True)
         rv.headers["Content-Range"] = f"bytes {byte1}-{byte2}/{file_size}"
@@ -5193,10 +5451,9 @@ def serve_tutorial_video():
     def generate_full():
         with open(cache_path, "rb") as f:
             while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                yield chunk
+                ch = f.read(65536)
+                if not ch: break
+                yield ch
 
     rv = Response(generate_full(), 200, mimetype="video/mp4", direct_passthrough=True)
     rv.headers["Accept-Ranges"] = "bytes"
@@ -5209,25 +5466,297 @@ def api_send_tutorial():
     d = request.json or {}
     uid = d.get("uid")
     tut_id = (d.get("tut_id") or "").strip()
-    if not uid:
-        return jsonify({"status": "error", "msg": "❌ ইউজার আইডি পাওয়া যায়নি!"})
+    if not uid: return jsonify({"status": "error", "msg": "❌ ইউজার আইডি পাওয়া যায়নি!"})
     vid, title = None, "Tutorial Video"
     if tut_id and tut_id != "default":
         try:
             td = sync_db["tutorials"].find_one({"_id": ObjectId(tut_id)})
-            if td:
-                vid = td.get("video_id")
-                title = f"{td.get('title', 'Tutorial')} ({td.get('lang', '')})"
+            if td: vid = td.get("video_id"); title = f"{td.get('title', 'Tutorial')} ({td.get('lang', '')})"
         except: pass
     if not vid:
         conf = sync_db["config"].find_one({"_id": "settings"}) or {}
         vid = conf.get("tutorial_vid")
-    if not vid:
-        return jsonify({"status": "error", "msg": "❌ টিউটোরিয়াল ভিডিও সেট করা নেই!"})
+    if not vid: return jsonify({"status": "error", "msg": "❌ টিউটোরিয়াল ভিডিও সেট করা নেই!"})
     ok = send_tg_tutorial_sync(int(uid), vid, title)
-    if ok:
-        return jsonify({"status": "success", "msg": "✅ টিউটোরিয়াল ভিডিওটি আপনার টেলিগ্রাম বটে পাঠানো হয়েছে!"})
+    if ok: return jsonify({"status": "success", "msg": "✅ টিউটোরিয়াল ভিডিওটি আপনার টেলিগ্রাম বটে পাঠানো হয়েছে!"})
     return jsonify({"status": "error", "msg": "❌ টেলিগ্রামে পাঠানো যায়নি, বটকে /start দিয়ে দেখুন!"})
+
+# ==========================================
+# LOG CHANNEL STREAMING SERVER + 10 HIGH-QUALITY PLAYERS
+# ==========================================
+def get_stream_doc_sync(code):
+    sdoc = sync_db["stream_links"].find_one({"_id": code})
+    if not sdoc:
+        return None
+    if not sdoc.get("file_size") and getattr(app, "is_connected", False):
+        try:
+            fut = asyncio.run_coroutine_threadsafe(app.get_messages(parse_chat_target(sdoc["log_chat_id"]), int(sdoc["log_msg_id"])), loop)
+            msg = fut.result(timeout=8)
+            media = msg.video or msg.document or msg.audio or msg.animation
+            if media:
+                f_size = int(getattr(media, "file_size", 0) or 0)
+                m_type = getattr(media, "mime_type", None) or sdoc.get("mime_type", "video/mp4")
+                f_name = getattr(media, "file_name", None) or sdoc.get("file_name", "video.mp4")
+                sync_db["stream_links"].update_one({"_id": code}, {"$set": {"file_size": f_size, "mime_type": m_type, "file_name": f_name}})
+                sdoc["file_size"], sdoc["mime_type"], sdoc["file_name"] = f_size, m_type, f_name
+        except: pass
+    return sdoc
+
+@web.route('/stream/<stream_code>', methods=['GET', 'HEAD'])
+@web.route('/stream/<stream_code>/<path:fname>', methods=['GET', 'HEAD'])
+def stream_log_file(stream_code, fname=None):
+    sdoc = get_stream_doc_sync(stream_code)
+    if not sdoc:
+        return "❌ Stream link not found or expired!", 404
+    if not getattr(app, "is_connected", False):
+        return "⏳ Bot client is connecting, please retry in a moment.", 503
+
+    file_size = int(sdoc.get("file_size") or 0)
+    mime_type = sdoc.get("mime_type") or "video/mp4"
+    file_name = fname or sdoc.get("file_name") or "video.mp4"
+    if not mime_type.startswith(("video/", "audio/")):
+        ext = file_name.lower().rsplit(".", 1)[-1] if "." in file_name else "mp4"
+        mime_type = {"mkv": "video/x-matroska", "webm": "video/webm", "avi": "video/x-msvideo", "mov": "video/quicktime"}.get(ext, "video/mp4")
+
+    range_header = request.headers.get("Range", "")
+    start, end = 0, (file_size - 1 if file_size > 0 else 0)
+    is_partial = False
+
+    if range_header and file_size > 0:
+        m = re.search(r"bytes=(\d*)-(\d*)", range_header)
+        if m:
+            is_partial = True
+            s_str, e_str = m.group(1), m.group(2)
+            if s_str:
+                start = int(s_str)
+                end = int(e_str) if e_str else file_size - 1
+            elif e_str:
+                suffix = int(e_str)
+                start = max(0, file_size - suffix)
+                end = file_size - 1
+
+    if file_size > 0:
+        if start >= file_size:
+            return Response(status=416, headers={"Content-Range": f"bytes */{file_size}"})
+        end = min(end, file_size - 1)
+        req_len = (end - start) + 1
+    else:
+        req_len = 0
+
+    disp = "attachment" if request.args.get("dl") == "1" else "inline"
+    headers = {
+        "Content-Type": mime_type,
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'{disp}; filename="{quote(file_name)}"',
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "public, max-age=3600"
+    }
+    if file_size > 0:
+        headers["Content-Length"] = str(req_len)
+        if is_partial:
+            headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
+    if request.method == "HEAD":
+        return Response("", 206 if is_partial else 200, headers=headers)
+
+    chunk_size = 1024 * 1024
+    offset_chunks = start // chunk_size
+    first_cut = start % chunk_size
+    limit_chunks = ((end // chunk_size) - offset_chunks + 1) if file_size > 0 else 0
+
+    def stream_generator():
+        q = queue.Queue(maxsize=4)
+        stop_ev = threading.Event()
+
+        async def _pump():
+            try:
+                msg = await app.get_messages(parse_chat_target(sdoc["log_chat_id"]), int(sdoc["log_msg_id"]))
+                if not msg or not (msg.video or msg.document or msg.audio or msg.animation):
+                    q.put(None)
+                    return
+                idx = 0
+                sent_bytes = 0
+                kwargs = {"offset": offset_chunks}
+                if limit_chunks > 0:
+                    kwargs["limit"] = limit_chunks
+                async for part in app.stream_media(msg, **kwargs):
+                    if stop_ev.is_set():
+                        break
+                    if idx == 0 and first_cut > 0:
+                        part = part[first_cut:]
+                    if req_len > 0:
+                        rem = req_len - sent_bytes
+                        if rem <= 0:
+                            break
+                        if len(part) > rem:
+                            part = part[:rem]
+                    if part:
+                        sent_bytes += len(part)
+                        while not stop_ev.is_set():
+                            try:
+                                q.put(part, timeout=1.0)
+                                break
+                            except queue.Full:
+                                continue
+                    idx += 1
+                    if req_len > 0 and sent_bytes >= req_len:
+                        break
+            except Exception as ex:
+                print(f"Stream Pump Error ({stream_code}): {ex}", flush=True)
+            finally:
+                try: q.put(None, timeout=1.0)
+                except: pass
+
+        asyncio.run_coroutine_threadsafe(_pump(), loop)
+        try:
+            while True:
+                item = q.get(timeout=45)
+                if item is None:
+                    break
+                yield item
+        except:
+            pass
+        finally:
+            stop_ev.set()
+
+    return Response(stream_generator(), 206 if is_partial else 200, headers=headers, direct_passthrough=True)
+
+PLAYER_LAUNCHER_HTML = r"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>{{ player_name }} — {{ title }}</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:radial-gradient(circle at top,#1e1b4b,#090d16 72%);color:#fff;font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;padding:16px}
+.card{width:100%;max-width:440px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.15);backdrop-filter:blur(12px);border-radius:22px;padding:22px 18px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.45)}
+.badge{display:inline-block;background:linear-gradient(90deg,#6366f1,#ec4899);padding:4px 12px;border-radius:20px;font-size:12px;font-weight:700;margin-bottom:10px}
+h2{margin:0 0 6px 0;font-size:19px}
+p{margin:0 0 14px 0;font-size:13px;color:#cbd5e1;line-height:1.5}
+.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:13px 16px;border-radius:14px;border:none;font-size:14.5px;font-weight:700;color:#fff;text-decoration:none;cursor:pointer;margin-bottom:10px}
+.b1{background:linear-gradient(90deg,#ff512f,#dd2476)}
+.b2{background:linear-gradient(90deg,#4f46e5,#06b6d4)}
+.b3{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2)}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:12px}
+.mini{background:rgba(255,255,255,.08);color:#e2e8f0;text-decoration:none;padding:9px 8px;border-radius:10px;font-size:12px;font-weight:700;border:1px solid rgba(255,255,255,.12);display:block}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="badge">{{ player_name }}</div>
+  <h2>{{ title }}</h2>
+  <p>অ্যাপ অটোমেটিক না খুললে নিচের <b>Open in {{ player_name }}</b> বাটনে ক্লিক করুন অথবা <b>Web HD Player</b> দিয়ে সরাসরি দেখুন।</p>
+  <a id="open-app" class="btn b1" href="{{ deep_link }}">🚀 Open in {{ player_name }}</a>
+  {% if alt_link %}<a class="btn b2" href="{{ alt_link }}">⚡ Alternate {{ player_name }} Link</a>{% endif %}
+  <a class="btn b2" href="{{ watch_url }}">🌐 Watch in Web HD Player</a>
+  <a class="btn b3" href="{{ stream_url }}?dl=1">⬇️ Direct Download (MP4)</a>
+  <button class="btn b3" onclick="navigator.clipboard.writeText('{{ stream_url }}');this.innerText='✅ Stream URL Copied!'">📋 Copy Stream URL (Kodi / Any Player)</button>
+  <div class="grid">
+    <a class="mini" href="/play/vlc/{{ code }}">🎬 VLC</a>
+    <a class="mini" href="/play/mx/{{ code }}">📱 MX Player</a>
+    <a class="mini" href="/play/playit/{{ code }}">▶️ PlayIt</a>
+    <a class="mini" href="/play/gphotos/{{ code }}">🖼️ Google Photos</a>
+    <a class="mini" href="/play/kmplayer/{{ code }}">🎥 KMPlayer</a>
+    <a class="mini" href="/play/nova/{{ code }}">🌟 Nova Player</a>
+    <a class="mini" href="/play/splayer/{{ code }}">⚡ SPlayer</a>
+    <a class="mini" href="/play/xplayer/{{ code }}">🎞️ XPlayer</a>
+    <a class="mini" href="/play/nplayer/{{ code }}">🎧 nPlayer</a>
+    <a class="mini" href="/watch/{{ code }}">📺 Kodi / Web</a>
+  </div>
+</div>
+{% if auto_launch %}
+<script>setTimeout(function(){try{window.location.href={{ deep_link_json | safe }};}catch(e){}},350);</script>
+{% endif %}
+</body>
+</html>"""
+
+WATCH_HD_HTML = r"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>{{ title }} — HD Stream</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:#090d16;color:#fff;font-family:system-ui,-apple-system,sans-serif;padding:12px}
+.wrap{max-width:720px;margin:0 auto}
+.v-box{width:100%;border-radius:16px;overflow:hidden;background:#000;border:1.5px solid rgba(99,102,241,.45);box-shadow:0 12px 32px rgba(0,0,0,.6)}
+video{width:100%;max-height:62vh;display:block;background:#000}
+h2{font-size:18px;margin:12px 2px 6px 2px}
+.note{font-size:12px;color:#94a3b8;margin-bottom:12px}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.pbtn{display:flex;align-items:center;justify-content:center;gap:6px;padding:11px 10px;border-radius:12px;background:linear-gradient(90deg,#4f46e5,#7c3aed);color:#fff;text-decoration:none;font-size:13px;font-weight:700;border:none;cursor:pointer}
+.pbtn.alt{background:linear-gradient(90deg,#ff512f,#dd2476)}
+.pbtn.dark{background:#1e293b;border:1px solid #334155}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="v-box">
+    <video id="hdv" controls autoplay playsinline preload="metadata" src="{{ stream_url }}"></video>
+  </div>
+  <h2>🎬 {{ title }}</h2>
+  <div class="note">🖼️ Google Photos / Gallery-তে সেভ করতে বা যেকোনো অ্যাপে চালাতে নিচের বাটন ব্যবহার করুন:</div>
+  <div class="grid">
+    <a class="pbtn" href="/play/vlc/{{ code }}">🎬 VLC Player</a>
+    <a class="pbtn" href="/play/mx/{{ code }}">📱 MX Player</a>
+    <a class="pbtn" href="/play/playit/{{ code }}">▶️ PlayIt</a>
+    <a class="pbtn alt" href="{{ stream_url }}?dl=1">🖼️ Save for Google Photos</a>
+    <a class="pbtn" href="/play/kmplayer/{{ code }}">🎥 KMPlayer</a>
+    <a class="pbtn" href="/play/nova/{{ code }}">🌟 Nova Player</a>
+    <a class="pbtn" href="/play/splayer/{{ code }}">⚡ SPlayer</a>
+    <a class="pbtn" href="/play/xplayer/{{ code }}">🎞️ XPlayer</a>
+    <a class="pbtn" href="/play/nplayer/{{ code }}">🎧 nPlayer</a>
+    <button class="pbtn dark" onclick="navigator.clipboard.writeText('{{ stream_url }}');this.innerText='✅ Copied for Kodi!'">📺 Copy Kodi URL</button>
+  </div>
+</div>
+</body>
+</html>"""
+
+@web.route('/play/<player>/<stream_code>')
+def player_launcher(player, stream_code):
+    sdoc = get_stream_doc_sync(stream_code)
+    if not sdoc:
+        return "❌ Stream link not found!", 404
+    conf = get_sync_ad_meta()["conf"]
+    live_url = get_live_web_url(conf).rstrip("/")
+    fname = quote(sdoc.get("file_name") or "video.mp4")
+    stream_url = f"{live_url}/stream/{stream_code}/{fname}"
+    watch_url = f"{live_url}/watch/{stream_code}"
+    title = sdoc.get("title") or "Video"
+    enc_title = quote(title)
+    host_path = re.sub(r"^https?://", "", stream_url)
+
+    p_map = {
+        "vlc": ("🎬 VLC Player", f"vlc://{stream_url}", f"intent://{host_path}#Intent;package=org.videolan.vlc;type=video/*;S.title={enc_title};end", True),
+        "mx": ("📱 MX Player", f"intent://{host_path}#Intent;package=com.mxtech.videoplayer.ad;type=video/*;S.title={enc_title};end", f"intent://{host_path}#Intent;package=com.mxtech.videoplayer.pro;type=video/*;S.title={enc_title};end", True),
+        "playit": ("▶️ PlayIt Player", f"playit://playerv2/video?url={quote(stream_url)}", f"intent://{host_path}#Intent;package=com.playit.videoplayer;type=video/*;S.title={enc_title};end", True),
+        "gphotos": ("🖼️ Google Photos / Web HD", f"intent://{host_path}#Intent;package=com.google.android.apps.photos;type=video/*;end", f"{stream_url}?dl=1", False),
+        "kmplayer": ("🎥 KMPlayer", f"kmplayer://{stream_url}", f"intent://{host_path}#Intent;package=com.kmplayer;type=video/*;S.title={enc_title};end", True),
+        "nova": ("🌟 Nova Video Player", f"intent://{host_path}#Intent;package=org.courville.nova;type=video/*;S.title={enc_title};end", stream_url, True),
+        "splayer": ("⚡ SPlayer", f"splayer://{stream_url}", f"intent://{host_path}#Intent;package=com.splayer;type=video/*;S.title={enc_title};end", True),
+        "xplayer": ("🎞️ XPlayer", f"intent://{host_path}#Intent;package=video.player.videoplayer;type=video/*;S.title={enc_title};end", stream_url, True),
+        "nplayer": ("🎧 nPlayer", f"nplayer-{stream_url}", stream_url, True),
+        "kodi": ("📺 Kodi / Web HD", watch_url, stream_url, False)
+    }
+    pname, dlink, alink, auto_l = p_map.get(player.lower(), ("📺 HD Player", watch_url, stream_url, False))
+    if player.lower() == "gphotos":
+        return redirect(watch_url)
+    return render_template_string(
+        PLAYER_LAUNCHER_HTML,
+        player_name=pname, title=title, deep_link=dlink, deep_link_json=json.dumps(dlink),
+        alt_link=alink, watch_url=watch_url, stream_url=stream_url, code=stream_code, auto_launch=auto_l
+    )
+
+@web.route('/watch/<stream_code>')
+def watch_hd_page(stream_code):
+    sdoc = get_stream_doc_sync(stream_code)
+    if not sdoc:
+        return "❌ Stream link not found!", 404
+    conf = get_sync_ad_meta()["conf"]
+    live_url = get_live_web_url(conf).rstrip("/")
+    fname = quote(sdoc.get("file_name") or "video.mp4")
+    stream_url = f"{live_url}/stream/{stream_code}/{fname}"
+    return render_template_string(WATCH_HD_HTML, title=sdoc.get("title") or "Video", stream_url=stream_url, code=stream_code)
 
 def create_ad_token(uid, kind, target, min_sec):
     tok = secrets.token_urlsafe(16)
@@ -5299,6 +5828,95 @@ def api_ad_start():
     tok = create_ad_token(uid, kind, target, req_sec)
     return jsonify({"status": "success", "token": tok, "min_sec": req_sec, "strict_ad": strict_ad})
 
+# ==========================================
+# PROFILE TIMER COIN (POPUNDER + MULTI BANNER ADS + /setstop)
+# ==========================================
+@web.route('/api/pop_ads/<int:uid>')
+def api_pop_ads(uid):
+    conf = get_sync_ad_meta()["conf"]
+    total_min = float(conf.get("pop_time_min", 2) or 2)
+    total_sec = max(5, int(round(total_min * 60)))
+    stop_sec = max(0, int(conf.get("pop_stop_sec", 30) or 0))
+    pop_coin = max(1, int(conf.get("pop_coin", 50) or 50))
+    items = list(sync_db["pop_ads"].find().sort("_id", -1))
+    ads_out = []
+    for it in items:
+        ads_out.append({
+            "_id": str(it["_id"]),
+            "code": it.get("code", ""),
+            "kind": it.get("kind", "html")
+        })
+    return jsonify({
+        "status": "success",
+        "total_min": total_min,
+        "total_sec": total_sec,
+        "stop_sec": stop_sec,
+        "pop_coin": pop_coin,
+        "ads": ads_out
+    })
+
+@web.route('/pop_frame')
+def serve_pop_frame():
+    items = list(sync_db["pop_ads"].find().sort("_id", -1))
+    mode = request.args.get("mode", "all")
+    blocks = []
+    for it in items:
+        c = str(it.get("code", "")).strip()
+        k = it.get("kind", "html")
+        if k == "url":
+            if mode in ("all", "banner"):
+                blocks.append(f'<div class="b-card" onclick="window.open(\'{html.escape(c)}\',\'_blank\')">🔥 Sponsored Ad — Tap to Open ↗️</div>')
+        else:
+            if mode == "pop" and k == "popscript":
+                blocks.append(c)
+            elif mode == "all":
+                blocks.append(f'<div class="b-wrap">{c}</div>')
+    body_html = "\n".join(blocks) if blocks else "<div style='color:#94a3b8;text-align:center;padding:18px;font-family:sans-serif;'>No Popunder / Banner Ads added yet.</div>"
+    page = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{{margin:0;padding:8px;background:#0f172a;color:#fff;font-family:system-ui,sans-serif}}
+.b-wrap{{margin:6px auto;text-align:center;overflow:hidden;border-radius:10px;background:rgba(255,255,255,.04);padding:4px}}
+.b-card{{margin:6px auto;padding:12px;border-radius:12px;background:linear-gradient(90deg,#4f46e5,#ec4899);color:#fff;font-weight:700;font-size:13px;text-align:center;cursor:pointer}}
+</style></head><body>{body_html}</body></html>"""
+    return Response(page, mimetype="text/html", headers={"Cache-Control": "no-store"})
+
+@web.route('/api/pop_start', methods=['POST'])
+def api_pop_start():
+    d = request.json or {}
+    uid = int(d.get("uid") or 0)
+    if not uid:
+        return jsonify({"status": "error", "msg": "Invalid user"})
+    conf = get_sync_ad_meta()["conf"]
+    total_sec = max(5, int(round(float(conf.get("pop_time_min", 2) or 2) * 60)))
+    tok = secrets.token_urlsafe(16)
+    now = time.time()
+    with POP_TOKENS_LOCK:
+        if len(POP_TOKENS) > 4000:
+            old = [k for k, v in POP_TOKENS.items() if (now - v["ts"]) > 7200]
+            for k in old: POP_TOKENS.pop(k, None)
+        POP_TOKENS[tok] = {"uid": uid, "req_sec": total_sec, "ts": now, "used": False}
+    return jsonify({"status": "success", "token": tok, "req_sec": total_sec})
+
+@web.route('/api/pop_claim', methods=['POST'])
+def api_pop_claim():
+    d = request.json or {}
+    uid = int(d.get("uid") or 0)
+    tok = d.get("token")
+    if not uid or not tok:
+        return jsonify({"status": "error", "msg": "❌ টাইমার সেশন পাওয়া যায়নি!"})
+    with POP_TOKENS_LOCK:
+        rec = POP_TOKENS.get(tok)
+        if not rec or rec.get("used") or rec["uid"] != uid:
+            return jsonify({"status": "error", "msg": "❌ টাইমার সেশন বাতিল হয়েছে, আবার শুরু করুন!"})
+        if (time.time() - rec["ts"]) < max(0, rec["req_sec"] - 2):
+            return jsonify({"status": "error", "msg": "⏳ নির্ধারিত সময় এখনো পূর্ণ হয়নি!"})
+        rec["used"] = True
+    conf = get_sync_ad_meta()["conf"]
+    coin = max(1, int(conf.get("pop_coin", 50) or 50))
+    sync_db["users"].update_one({"_id": uid}, {"$inc": {"balance": coin}}, upsert=True)
+    return jsonify({"status": "success", "msg": f"🎉 +{coin} Timer Coins পেয়েছেন!", "coin": coin})
+
 @web.route('/api/shorten', methods=['POST'])
 def api_shorten():
     url = (request.json.get("url") or "").strip()
@@ -5324,12 +5942,12 @@ SHORT_VERIFY_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>{{ site_name }} — Link Verification</title>
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>try{if(window.Telegram&&Telegram.WebApp){Telegram.WebApp.ready();Telegram.WebApp.expand();}}catch(e){}</script>
 {% for z in zone_ids %}<script src="https://libtl.com/sdk.js" data-zone="{{ z }}" data-sdk="show_{{ z }}" defer></script>{% endfor %}
 <style>
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;background:linear-gradient(135deg,#0f172a,#1e1b4b);color:#fff;font-family:'Hind Siliguri',system-ui,sans-serif;display:flex;align-items:center;justify-content:center;padding:18px}
+body{margin:0;min-height:100vh;background:linear-gradient(135deg,#0f172a,#1e1b4b);color:#fff;font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;padding:18px}
 .card{background:#fff;color:#0f172a;width:100%;max-width:420px;border-radius:22px;padding:24px 20px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.35)}
 .badge{display:inline-block;background:#eef2ff;color:#4f46e5;font-weight:700;font-size:12px;padding:4px 12px;border-radius:20px;margin-bottom:10px}
 h2{margin:0 0 8px 0;font-size:21px}
@@ -5342,61 +5960,102 @@ p{margin:0 0 18px 0;font-size:13.5px;color:#64748b}
 .timer-box{display:none;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:14px;margin-bottom:12px}
 .timer-num{font-size:38px;font-weight:800;color:#e11d48;line-height:1.1}
 .warn-msg{display:none;background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;border-radius:12px;padding:10px;font-size:13px;font-weight:600;margin-bottom:12px}
+.inapp-ad-ov{display:none;position:fixed;inset:0;z-index:10050;background:#0f172a;flex-direction:column}
+.inapp-ad-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;background:#1e293b;color:#fff;border-bottom:1px solid rgba(255,255,255,.12)}
+.inapp-back-btn{background:rgba(255,255,255,.14);color:#fff;border:1px solid rgba(255,255,255,.22);padding:6px 12px;border-radius:10px;font-size:13px;font-weight:700;cursor:pointer}
+.inapp-ad-urlbox{flex:1;min-width:0;background:rgba(15,23,42,.85);border:1px solid rgba(255,255,255,.16);border-radius:14px;padding:5px 10px;text-align:left}
+.inapp-ad-ttl{font-size:11.5px;font-weight:700;color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inapp-ad-url{font-size:10.5px;color:#38bdf8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:monospace}
+.inapp-ad-badge{background:linear-gradient(90deg,#f59e0b,#ef4444);color:#fff;padding:5px 11px;border-radius:14px;font-size:12px;font-weight:800;white-space:nowrap}
+.inapp-ad-body{position:relative;flex:1;width:100%;height:100%;background:#fff;overflow:hidden}
+.inapp-ad-loader{position:absolute;inset:0;display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;background:#0f172a;color:#cbd5e1;font-size:13.5px;font-weight:600;z-index:2}
+.inapp-ad-frame{width:100%;height:100%;border:none;display:block;background:#fff}
 </style>
 </head>
 <body>
 <div class="card">
   <div class="badge">🔗 {{ site_name }} Safe Link</div>
   <h2>লিংকটি ভেরিফাই করুন</h2>
-  <p>অ্যাড শেষ না হওয়া পর্যন্ত ব্যাক করবেন না। সময়ের আগে ফিরে আসলে পুনরায় অ্যাড দেখতে হবে।</p>
+  <p>অ্যাড শেষ না হওয়া পর্যন্ত ব্যাক করবেন না। সময়ের আগে ফিরে আসলে টাইমার থেমে যাবে এবং পুনরায় নতুন অ্যাড দেখতে হবে।</p>
   <div class="warn-msg" id="warn-msg"></div>
 
   <div id="verify-options">
     {% if zone_ids %}
     <button class="btn btn-monetag" onclick="verifyMonetag()">📺 Monetag Ad দিয়ে Verify করুন</button>
     {% endif %}
-    {% if ad_link %}
+    {% if ad_links %}
     <button class="btn btn-link" onclick="verifyLinkAd()">🔗 Link Ad (Adsterra) দিয়ে Verify করুন</button>
     {% endif %}
-    {% if not zone_ids and not ad_link %}
-    <button class="btn btn-monetag" onclick="startDirectWait()">⚡ Verify & Continue</button>
+    {% if not zone_ids and not ad_links %}
+    <button class="btn btn-monetag" onclick="startDirectWait()">⚡ Verify &amp; Continue</button>
     {% endif %}
   </div>
 
   <div class="timer-box" id="timer-box">
     <div id="t-status" style="font-size:13px;color:#475569;">অ্যাড ভেরিফিকেশন চলছে, অনুগ্রহ করে অপেক্ষা করুন...</div>
     <div class="timer-num" id="t-num">{{ wait_time }}</div>
-    <button id="t-retry-btn" class="btn btn-link" style="display:none;margin-top:10px;margin-bottom:0;" onclick="verifyLinkAd()">🔗 পুনরায় অ্যাডে ক্লিক করুন</button>
+    <button id="t-retry-btn" class="btn btn-link" style="display:none;margin-top:10px;margin-bottom:0;" onclick="verifyLinkAd()">🔗 পুনরায় নতুন অ্যাড দেখুন (Retry Ad)</button>
   </div>
 
   <a id="go-btn" class="btn btn-go" href="#">✅ লিংক আনলক হয়েছে — এখানে ক্লিক করুন</a>
 </div>
+
+<div id="inapp-ad-ov" class="inapp-ad-ov">
+  <div class="inapp-ad-hdr">
+    <button type="button" id="inapp-ad-back" class="inapp-back-btn">❮ Back</button>
+    <div class="inapp-ad-urlbox">
+      <div class="inapp-ad-ttl" id="inapp-ad-ttl">🔒 WebApp Ad Browser</div>
+      <div class="inapp-ad-url" id="inapp-ad-url"></div>
+    </div>
+    <div id="inapp-ad-badge" class="inapp-ad-badge">⏳ {{ wait_time }}s</div>
+  </div>
+  <div class="inapp-ad-body">
+    <div id="inapp-ad-loader" class="inapp-ad-loader">⏳ অ্যাড লোড হচ্ছে...</div>
+    <iframe id="inapp-ad-frame" class="inapp-ad-frame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer"></iframe>
+  </div>
+</div>
+
 <script>
+const tg=window.Telegram?.WebApp;
 const shortCode={{ short_code_json | safe }};
-const adLink={{ ad_link_json | safe }};
+const adLinks={{ ad_links_json | safe }};
 const zoneIds={{ zone_ids_json | safe }};
 const waitTime={{ wait_time }};
 const monetagWait={{ monetag_wait }};
 const strictAd={{ strict_ad_json | safe }};
-let curToken=null, curIv=null, cleanupList=[];
+const adBrowser={{ ad_browser_json | safe }};
+let curToken=null, curIv=null, cleanupList=[], lastUsedLink=null;
 
-function showWarn(msg){
-  const w=document.getElementById('warn-msg');
-  w.innerText=msg; w.style.display='block';
-  document.getElementById('timer-box').style.display='none';
-  document.getElementById('verify-options').style.display='block';
+function pickNextLink(){
+  if(!adLinks||!adLinks.length)return null;
+  if(adLinks.length===1)return adLinks[0];
+  const pool=adLinks.filter(l=>l!==lastUsedLink);
+  const chosen=pool[Math.floor(Math.random()*pool.length)];
+  lastUsedLink=chosen;
+  return chosen;
+}
+function closeInApp(){
+  const ov=document.getElementById('inapp-ad-ov'), fr=document.getElementById('inapp-ad-frame'), ld=document.getElementById('inapp-ad-loader');
+  if(ov)ov.style.display='none';
+  if(fr){fr.onload=null;fr.src='about:blank';}
+  if(ld)ld.style.display='flex';
 }
 function cleanupWatchers(){
   if(curIv){clearInterval(curIv);curIv=null;}
-  while(cleanupList.length){
-    try{cleanupList.pop()();}catch(e){}
-  }
+  while(cleanupList.length){try{cleanupList.pop()();}catch(e){}}
+  closeInApp();
+}
+function showWarn(msg){
+  cleanupWatchers();
+  const w=document.getElementById('warn-msg');
+  w.innerText=msg; w.style.display='block';
+  document.getElementById('timer-box').style.display='block';
+  document.getElementById('t-retry-btn').style.display='flex';
+  document.getElementById('verify-options').style.display='none';
 }
 async function startServerAdToken(mode,minSec){
   const r=await fetch('/api/ad_start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:0,kind:'short',target:shortCode,mode,min_sec:minSec})});
-  const d=await r.json();
-  curToken=d.token;
-  return d;
+  const d=await r.json(); curToken=d.token; return d;
 }
 async function unlockTarget(){
   cleanupWatchers();
@@ -5409,13 +6068,11 @@ async function unlockTarget(){
   document.getElementById('warn-msg').style.display='none';
   document.getElementById('verify-options').style.display='none';
   document.getElementById('timer-box').style.display='none';
-  const g=document.getElementById('go-btn');
-  g.style.display='flex';
-  g.href=d.url;
+  const g=document.getElementById('go-btn'); g.style.display='flex'; g.href=d.url;
 }
 async function verifyMonetag(){
   document.getElementById('warn-msg').style.display='none';
-  const zid=zoneIds[0];
+  const zid=zoneIds[Math.floor(Math.random()*zoneIds.length)];
   await startServerAdToken('monetag',monetagWait);
   const t0=Date.now();
   if(zid && typeof window['show_'+zid]==='function'){
@@ -5427,23 +6084,19 @@ async function verifyMonetag(){
         showWarn(`❌ অ্যাড শেষ হওয়ার আগেই ব্যাক করেছেন (${Math.floor(el)}s)! অন্তত ${monetagWait}s অপেক্ষা করে আবার দেখুন।`);
         return;
       }
-      await unlockTarget();
-      return;
+      await unlockTarget(); return;
     }catch(e){
-      if(strictAd){
-        curToken=null;
-        showWarn('❌ অ্যাড সম্পূর্ণ না করেই ফিরে এসেছেন! আবার অ্যাড দেখুন।');
-        return;
-      }
+      if(strictAd){curToken=null;showWarn('❌ অ্যাড সম্পূর্ণ না করেই ফিরে এসেছেন! আবার অ্যাড দেখুন।');return;}
     }
   }
-  startCountdown(3, false);
+  startCountdown(3, false, null);
 }
 async function verifyLinkAd(){
   document.getElementById('warn-msg').style.display='none';
   document.getElementById('t-retry-btn').style.display='none';
+  const link=pickNextLink();
   await startServerAdToken('link',waitTime||5);
-  startCountdown(waitTime||5, true, adLink);
+  startCountdown(waitTime||5, true, link);
 }
 async function startDirectWait(){
   await startServerAdToken('link',3);
@@ -5452,107 +6105,101 @@ async function startDirectWait(){
 function startCountdown(sec, trackEarly, targetAdUrl){
   cleanupWatchers();
   document.getElementById('verify-options').style.display='none';
-  const tb=document.getElementById('timer-box'),
-        tn=document.getElementById('t-num'),
-        ts=document.getElementById('t-status'),
-        rb=document.getElementById('t-retry-btn'),
-        wm=document.getElementById('warn-msg');
-  tb.style.display='block';
-  rb.style.display='none';
-  wm.style.display='none';
-  ts.style.color='#475569';
-  ts.innerText='অ্যাড ভেরিফিকেশন চলছে, অনুগ্রহ করে অপেক্ষা করুন...';
-  tn.style.color='#e11d48';
-  tn.innerText=sec;
+  const tb=document.getElementById('timer-box'), tn=document.getElementById('t-num'), ts=document.getElementById('t-status'), rb=document.getElementById('t-retry-btn'), wm=document.getElementById('warn-msg');
+  const inappOv=document.getElementById('inapp-ad-ov'), inappBack=document.getElementById('inapp-ad-back'), inappBadge=document.getElementById('inapp-ad-badge'), inappLoader=document.getElementById('inapp-ad-loader'), inappFrame=document.getElementById('inapp-ad-frame'), inappTtl=document.getElementById('inapp-ad-ttl'), inappUrl=document.getElementById('inapp-ad-url');
+  tb.style.display='block'; rb.style.display='none'; wm.style.display='none';
+  ts.style.color='#475569'; ts.innerText='অ্যাড ভেরিফিকেশন চলছে, অনুগ্রহ করে অপেক্ষা করুন...';
+  tn.style.color='#e11d48'; tn.innerText=sec;
 
+  const useInApp=(adBrowser==='inapp');
   const startTs=Date.now();
-  let leftPage=false, leftAt=0, paused=false;
+  let leftPage=false, leftAt=0, paused=false, completed=false;
 
   function pauseEarly(msg){
-    if(paused)return;
-    paused=true;
-    cleanupWatchers();
-    curToken=null;
+    if(paused||completed)return;
+    paused=true; cleanupWatchers(); curToken=null;
     const rem=Math.max(1,Math.ceil(sec-((Date.now()-startTs)/1000)));
-    tn.style.color='#f59e0b';
-    tn.innerText=rem+'s ⏸️';
-    ts.style.color='#dc2626';
-    ts.innerHTML='<b>⏸️ টাইমার পজ হয়েছে! পুনরায় অ্যাডে ক্লিক করুন।</b>';
-    wm.innerText=msg||'❌ অ্যাডের সময় শেষ হওয়ার আগেই ফিরে এসেছেন! কোনো লিংক আনলক হয়নি। নিচের বাটনে ক্লিক করে পুনরায় অ্যাড দেখুন।';
-    wm.style.display='block';
-    rb.style.display='flex';
+    tn.style.color='#f59e0b'; tn.innerText=rem+'s ⏸️';
+    ts.style.color='#dc2626'; ts.innerHTML='<b>⏸️ টাইমার বন্ধ হয়েছে! নিচের বাটনে ক্লিক করে নতুন অ্যাড দেখুন।</b>';
+    wm.innerText=msg||'❌ অ্যাডের সময় শেষ হওয়ার আগেই ফিরে এসেছেন! পুনরায় অ্যাডে ক্লিক করুন।';
+    wm.style.display='block'; rb.style.display='flex';
+  }
+  function handleEarlyBack(){
+    if(paused||completed)return;
+    const el=(Date.now()-startTs)/1000;
+    if(el<sec-0.4)pauseEarly(); else{completed=true;unlockTarget();}
+  }
+  function checkReturnNow(){
+    if(!leftPage||paused||completed||document.hidden)return;
+    if(tg&&tg.isActive===false)return;
+    if((Date.now()-leftAt)<100)return;
+    const el=(Date.now()-startTs)/1000;
+    if(el<sec-0.4)pauseEarly(); else{completed=true;unlockTarget();}
   }
 
-  function checkReturnNow(){
-    if(!leftPage||paused||document.hidden)return;
-    if((Date.now()-leftAt)<120)return;
-    const elapsed=(Date.now()-startTs)/1000;
-    if(elapsed<sec-0.5){
-      pauseEarly();
+  if(targetAdUrl){
+    if(useInApp){
+      try{inappTtl.innerText='🔒 '+(new URL(targetAdUrl).hostname);}catch(e){inappTtl.innerText='🔒 Safe Ad Viewer';}
+      inappUrl.innerText=targetAdUrl;
+      inappBadge.innerText='⏳ '+sec+'s';
+      inappLoader.style.display='flex';
+      inappFrame.onload=()=>{inappLoader.style.display='none';};
+      const ldt=setTimeout(()=>{inappLoader.style.display='none';},2200);
+      inappFrame.src=targetAdUrl; inappOv.style.display='flex'; inappBack.onclick=handleEarlyBack;
+      cleanupList.push(()=>{clearTimeout(ldt);inappBack.onclick=null;});
+      if(tg?.BackButton){
+        try{tg.BackButton.show();tg.BackButton.onClick(handleEarlyBack);cleanupList.push(()=>{try{tg.BackButton.offClick(handleEarlyBack);tg.BackButton.hide();}catch(e){}});}catch(e){}
+      }
     } else {
-      clearInterval(curIv); curIv=null;
-      unlockTarget();
+      let opened=false;
+      if(tg&&tg.openLink){
+        try{if(adBrowser==='chrome')tg.openLink(targetAdUrl,{try_browser:'chrome'});else tg.openLink(targetAdUrl);opened=true;}catch(e){}
+      }
+      if(!opened){try{const w=window.open(targetAdUrl,'_blank');opened=(w!==null);}catch(e){}}
+      if(!opened){
+        // Fallback to in-app frame if external/Telegram popup blocked
+        inappUrl.innerText=targetAdUrl; inappBadge.innerText='⏳ '+sec+'s';
+        inappFrame.src=targetAdUrl; inappOv.style.display='flex'; inappBack.onclick=handleEarlyBack;
+        cleanupList.push(()=>{inappBack.onclick=null;});
+      }
     }
   }
 
-  if(strictAd && trackEarly){
-    const markLeft=()=>{ if(!leftPage){leftPage=true;leftAt=Date.now();} };
-    const onVis=()=>{ if(document.hidden)markLeft(); else checkReturnNow(); };
+  if(strictAd && trackEarly && targetAdUrl){
+    const markLeft=()=>{if(!leftPage){leftPage=true;leftAt=Date.now();}};
+    const onVis=()=>{if(document.hidden)markLeft();else checkReturnNow();};
     document.addEventListener('visibilitychange',onVis);
     window.addEventListener('blur',markLeft);
     window.addEventListener('focus',checkReturnNow);
     window.addEventListener('pagehide',markLeft);
     window.addEventListener('pageshow',checkReturnNow);
-    cleanupList.push(
-      ()=>document.removeEventListener('visibilitychange',onVis),
-      ()=>window.removeEventListener('blur',markLeft),
-      ()=>window.removeEventListener('focus',checkReturnNow),
-      ()=>window.removeEventListener('pagehide',markLeft),
-      ()=>window.removeEventListener('pageshow',checkReturnNow)
-    );
-
-    let lastRaf=performance.now(), rafId=0;
-    const rafLoop=(now)=>{
-      if(paused)return;
-      if((now-lastRaf)>850){
-        if(!leftPage){leftPage=true;leftAt=Date.now()-200;}
-        checkReturnNow();
-        if(paused)return;
-      }
-      lastRaf=now;
+    cleanupList.push(()=>document.removeEventListener('visibilitychange',onVis),()=>window.removeEventListener('blur',markLeft),()=>window.removeEventListener('focus',checkReturnNow),()=>window.removeEventListener('pagehide',markLeft),()=>window.removeEventListener('pageshow',checkReturnNow));
+    if(tg?.onEvent&&tg?.offEvent){
+      tg.onEvent('deactivated',markLeft); tg.onEvent('activated',checkReturnNow);
+      cleanupList.push(()=>{try{tg.offEvent('deactivated',markLeft);tg.offEvent('activated',checkReturnNow);}catch(e){}});
+    }
+    if(!useInApp){
+      let lastRaf=performance.now(), rafId=0;
+      const rafLoop=(now)=>{
+        if(paused||completed)return;
+        if((now-lastRaf)>650){if(!leftPage){leftPage=true;leftAt=Date.now()-150;}checkReturnNow();if(paused||completed)return;}
+        lastRaf=now; rafId=requestAnimationFrame(rafLoop);
+      };
       rafId=requestAnimationFrame(rafLoop);
-    };
-    rafId=requestAnimationFrame(rafLoop);
-    cleanupList.push(()=>cancelAnimationFrame(rafId));
-  }
-
-  if(targetAdUrl){
-    let blocked=false;
-    try{
-      const w=window.open(targetAdUrl,'_blank');
-      if(w===null)blocked=true;
-    }catch(e){blocked=true;}
-    if(strictAd && trackEarly && blocked){
-      pauseEarly('⚠️ পপ-আপ ব্লক হয়েছে! নিচের "পুনরায় অ্যাডে ক্লিক করুন" বাটনে চাপ দিন।');
-      return;
+      cleanupList.push(()=>cancelAnimationFrame(rafId));
     }
   }
 
   curIv=setInterval(()=>{
-    if(paused)return;
-    if(strictAd && trackEarly){
-      const away=document.hidden || !document.hasFocus();
-      if(away){
-        if(!leftPage){leftPage=true;leftAt=Date.now();}
-      } else if(leftPage){
-        checkReturnNow();
-        if(paused)return;
-      }
+    if(paused||completed)return;
+    if(strictAd && trackEarly && targetAdUrl){
+      const away=document.hidden||(tg&&tg.isActive===false);
+      if(away){if(!leftPage){leftPage=true;leftAt=Date.now();}}
+      else if(leftPage){checkReturnNow();if(paused||completed)return;}
     }
-    const elapsed=(Date.now()-startTs)/1000;
-    const rem=Math.max(0,Math.ceil(sec-elapsed));
-    tn.innerText=rem;
-    if(elapsed>=sec){ clearInterval(curIv); curIv=null; unlockTarget(); }
+    const elapsed=(Date.now()-startTs)/1000, rem=Math.max(0,Math.ceil(sec-elapsed));
+    tn.innerText=rem; if(targetAdUrl)inappBadge.innerText=rem>0?('⏳ '+rem+'s'):'✅ 0s';
+    if(elapsed>=sec){completed=true;unlockTarget();}
   },200);
 }
 </script>
@@ -5569,19 +6216,19 @@ def short_link_gate(code):
     conf = meta["conf"]
     links = meta["links"]
     zones = meta["zones"]
-    ad_link = random.choice(links) if links else None
     wait_time = random.choice(conf.get("direk_wait", [5]))
     return render_template_string(
         SHORT_VERIFY_HTML,
         site_name=conf.get("site_name", "Moviee Link"),
         short_code_json=json.dumps(code),
-        ad_link=ad_link,
-        ad_link_json=json.dumps(ad_link),
+        ad_links=links,
+        ad_links_json=json.dumps(links),
         zone_ids=zones,
         zone_ids_json=json.dumps(zones),
         wait_time=wait_time,
         monetag_wait=int(conf.get("monetag_wait", 4)),
-        strict_ad_json=json.dumps(bool(conf.get("strict_ad", True)))
+        strict_ad_json=json.dumps(bool(conf.get("strict_ad", True))),
+        ad_browser_json=json.dumps(conf.get("ad_browser", "inapp"))
     )
 
 @web.route('/api/verify_short', methods=['POST'])
@@ -5886,12 +6533,40 @@ def api_search_history():
     sync_db["users"].update_one({"_id": uid}, {"$set": {"search_history": hist}}, upsert=True)
     return jsonify({"status": "success", "history": hist})
 
+def record_daily_unique_view_sync(fid, uid):
+    if not fid or not uid:
+        return False, None
+    try:
+        today = datetime.now().strftime("%Y-%m-%d")
+        u = sync_db["users"].find_one({"_id": int(uid)}, {"daily_viewed": 1}) or {}
+        dv = u.get("daily_viewed", {})
+        today_list = dv.get(today, [])
+        if fid in today_list:
+            return False, None
+        sync_db["users"].update_one({"_id": int(uid)}, {"$set": {"daily_viewed": {today: today_list + [fid]}}}, upsert=True)
+        for dbx in get_extra_dbs_sync():
+            res = dbx["files"].update_one({"_id": fid}, {"$inc": {"views": 1}})
+            if res.matched_count > 0:
+                doc = dbx["files"].find_one({"_id": fid}, {"views": 1}) or {}
+                new_v = int(doc.get("views", 1))
+                if HOME_DATA_CACHE["data"] and HOME_DATA_CACHE["data"].get("files"):
+                    for it in HOME_DATA_CACHE["data"]["files"]:
+                        if it.get("_id") == fid:
+                            it["views"] = new_v
+                            break
+                return True, new_v
+    except:
+        pass
+    return False, None
+
 @web.route('/api/action', methods=['POST'])
 def handle_actions():
     d = request.json or {}
     act, uid, fid = d.get('action'), d.get('uid'), d.get('file_id')
     if act == "history":
         sync_db["users"].update_one({"_id": uid}, {"$addToSet": {"history": fid}}, upsert=True)
+        _, new_v = record_daily_unique_view_sync(fid, uid)
+        return jsonify({"status": "success", "views": new_v})
     elif act == "clear_history":
         sync_db["users"].update_one({"_id": uid}, {"$set": {"history": []}}, upsert=True)
         return jsonify({"status": "success"})
@@ -6031,7 +6706,7 @@ def api_home_data():
     resp = jsonify({"files": p["files"], "user": u_state, "ad_browser": p["config"].get("ad_browser", "inapp")})
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return resp
-# ==========================================
+    # ==========================================
 # 11. HTML MINI APP UI & SERVER RUNNER
 # ==========================================
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -6059,7 +6734,6 @@ body.ready{background:#f4f5f7}
 @keyframes fadeInSlide{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
 @keyframes popIn{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:scale(1)}}
 @keyframes pulseGlow{0%,100%{box-shadow:0 0 0 0 rgba(108,92,231,.4),0 0 10px rgba(236,72,153,.24)}50%{box-shadow:0 0 0 6px rgba(108,92,231,0),0 0 14px rgba(6,182,212,.38)}}
-@keyframes posterGlow{0%{box-shadow:0 4px 14px rgba(124,58,237,.24),0 0 0 1.5px rgba(124,58,237,.4)}50%{box-shadow:0 6px 18px rgba(236,72,153,.3),0 0 0 1.5px rgba(6,182,212,.55)}100%{box-shadow:0 4px 14px rgba(124,58,237,.24),0 0 0 1.5px rgba(124,58,237,.4)}}
 @keyframes detPosterNeon{0%{box-shadow:0 0 20px rgba(124,58,237,.55),0 0 34px rgba(236,72,153,.3)}50%{box-shadow:0 0 24px rgba(6,182,212,.68),0 0 38px rgba(124,58,237,.4)}100%{box-shadow:0 0 20px rgba(124,58,237,.55),0 0 34px rgba(236,72,153,.3)}}
 @keyframes neonBtnGlow{0%,100%{box-shadow:0 4px 12px rgba(108,92,231,.42)}50%{box-shadow:0 4px 16px rgba(6,182,212,.5)}}
 @keyframes neonTextGlow{0%,100%{text-shadow:0 0 8px rgba(124,58,237,.24)}50%{text-shadow:0 0 12px rgba(6,182,212,.4)}}
@@ -6068,7 +6742,6 @@ body.ready{background:#f4f5f7}
 @keyframes dotBlink{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.75)}}
 @keyframes navPop{0%{transform:translateY(0) scale(1)}50%{transform:translateY(-4px) scale(1.16)}100%{transform:translateY(-1px) scale(1.05)}}
 @keyframes rippleAnim{to{transform:scale(4);opacity:0}}
-@keyframes gentleBob{0%,100%{transform:translateY(0)}50%{transform:translateY(-2px)}}
 
 .anim-btn,button,.cat-pill,.lang-pill,.watch-pill,.q-btn,.s-tab,.btn-p,.unlock-opt,.p-like,.p-dl,.p-save,.tut-btn,.back-btn,.shr-c,.tut-lang-pill,.lang-big-btn,.tut-tg-btn,.ui-lang-b{
   transition:transform .16s cubic-bezier(.34,1.56,.64,1),box-shadow .2s ease,background .2s ease;
@@ -6100,15 +6773,25 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 .live-dot{width:8px;height:8px;background:#ff3b30;border-radius:50%;animation:dotBlink 1s infinite}.marquee-wrap{flex:1;overflow:hidden;white-space:nowrap}
 .marquee-txt{display:inline-block;padding-left:100%;font-size:12px;animation:scr 18s linear infinite}@keyframes scr{0%{transform:translateX(0)}100%{transform:translateX(-100%)}}
 
-.search-box-wrap{display:none;padding:10px 14px;background:#fff;border-bottom:1px solid #e2e8f0}.search-box-wrap.open{display:block;animation:fadeInSlide .2s ease}
-.s-inp-row{display:flex;gap:8px;align-items:center}
-.s-input{width:100%;padding:10px 14px;border-radius:12px;border:1.5px solid #e2e8f0;background:#f8fafc;font-size:14px;outline:none;color:#111}
-.sh-wrap{margin-top:8px;display:none}
-.sh-hdr{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:#64748b;font-weight:700;margin-bottom:6px}
-.sh-clr{background:#fee2e2;color:#dc2626;border:none;border-radius:10px;padding:2px 8px;font-size:11px;font-weight:700;cursor:pointer}
-.sh-chips{display:flex;flex-wrap:wrap;gap:6px}
-.sh-chip{display:inline-flex;align-items:center;gap:6px;background:#f1f5f9;border:1px solid #cbd5e1;color:#334155;padding:4px 10px;border-radius:14px;font-size:12px;font-weight:600;cursor:pointer}
-.sh-del{background:#cbd5e1;color:#1e293b;border:none;width:16px;height:16px;border-radius:50%;font-size:10px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;line-height:1}
+/* === YOUTUBE STYLE SEARCH BAR WITH CROSS BUTTON === */
+.search-box-wrap{display:none;padding:10px 14px;background:#fff;border-bottom:1.5px solid #e2e8f0;position:sticky;top:50px;z-index:88}.search-box-wrap.open{display:block;animation:fadeInSlide .2s ease}
+.s-inp-row{display:flex;gap:6px;align-items:center}
+.s-inp-wrap{position:relative;flex:1;min-width:0}
+.s-input{width:100%;padding:10px 14px;border-radius:12px;border:1.5px solid #cbd5e1;background:#f8fafc;font-size:14px;outline:none;color:#111}
+.s-input:focus{border-color:#6366f1;background:#fff}
+.s-clr-x{position:absolute;right:8px;top:50%;transform:translateY(-50%);width:24px;height:24px;border-radius:50%;background:#e2e8f0;color:#1e293b;border:none;font-size:13px;font-weight:800;display:none;align-items:center;justify-content:center;cursor:pointer;padding:0;line-height:1}
+.s-close-btn{background:#f1f5f9;color:#475569;border:1px solid #cbd5e1;border-radius:12px;padding:10px 11px;font-size:12px;font-weight:700;cursor:pointer;flex-shrink:0}
+.sh-wrap{margin-top:10px;display:none}
+.sh-hdr{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#64748b;font-weight:700;margin-bottom:6px}
+.sh-clr{background:#fee2e2;color:#dc2626;border:none;border-radius:10px;padding:3px 10px;font-size:11px;font-weight:700;cursor:pointer}
+.sh-list{display:flex;flex-direction:column;gap:4px}
+.sh-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 10px;border-radius:12px;background:#f8fafc;border:1px solid #e2e8f0;cursor:pointer}
+.sh-row:active{background:#eef2ff}
+.sh-row-l{display:flex;align-items:center;gap:10px;min-width:0;flex:1;font-size:13.5px;font-weight:600;color:#1e293b}
+.sh-row-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sh-del{background:#e2e8f0;color:#334155;border:none;width:24px;height:24px;border-radius:50%;font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;flex-shrink:0}
+body.yt-search-idle #cat-pills,body.yt-search-idle #lang-pills,body.yt-search-idle .catalog-bar,body.yt-search-idle #pinned-section,body.yt-search-idle #feed-list{display:none!important}
+.yt-empty-hint{text-align:center;color:#64748b;font-size:12.5px;padding:18px 8px}
 
 .cat-scroll{display:flex;flex-wrap:nowrap;gap:8px;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;touch-action:pan-x;padding:8px 14px 4px 14px;scrollbar-width:none}
 .cat-scroll::-webkit-scrollbar{display:none}
@@ -6127,7 +6810,7 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 .pin-card{flex:0 0 auto;min-width:166px;max-width:166px;cursor:pointer}.pin-card:active{transform:scale(.95)}
 .pin-img-w{position:relative;width:100%;aspect-ratio:16/9;border-radius:12px;overflow:hidden;background:#141624;box-shadow:0 4px 14px rgba(124,58,237,.22)}.pin-img-w img{width:100%;height:100%;object-fit:cover;display:block}
 .pin-tag{position:absolute;top:6px;left:6px;z-index:4;background:linear-gradient(90deg,#ff512f,#dd2476);color:#fff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:10px}
-.pin-views{position:absolute;bottom:6px;right:6px;z-index:4;background:rgba(0,0,0,.74);color:#fff;font-size:10px;padding:2px 6px;border-radius:8px}
+.pin-views{position:absolute;bottom:6px;right:6px;z-index:4;background:rgba(0,0,0,.78);color:#fff;font-size:10px;font-weight:700;padding:2px 7px;border-radius:8px}
 .pin-t{font-size:12.5px;font-weight:600;margin-top:5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 
 .feed-wrap{padding:4px 14px}.feed-card{background:#fff;border-radius:16px;margin-bottom:14px;overflow:hidden;border:1.5px solid rgba(124,58,237,.28);box-shadow:0 4px 14px rgba(124,58,237,.12);cursor:pointer;content-visibility:auto;contain-intrinsic-size:260px}
@@ -6153,7 +6836,6 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 .blur-ov{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;background:rgba(15,10,25,0.38);color:#fff;text-align:center;padding:10px;cursor:pointer}
 .blur-ov span{background:linear-gradient(90deg,#be123c,#9333ea);padding:6px 14px;border-radius:20px;font-size:12px;font-weight:700;border:1px solid rgba(255,255,255,.35)}
 
-/* === YEAR-WISE NO-POSTER CATALOG BOXES === */
 .cat-box-list{padding:8px 14px;display:flex;flex-direction:column;gap:9px}
 .cat-item-box{background:#fff;border-radius:14px;padding:12px 14px;border:1.5px solid rgba(99,102,241,.25);box-shadow:0 2px 10px rgba(79,70,229,.08);display:flex;justify-content:space-between;align-items:center;gap:10px;cursor:pointer;content-visibility:auto;contain-intrinsic-size:66px}
 .cat-item-box:active{transform:scale(.97)}
@@ -6162,11 +6844,9 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 .cat-yr-b{background:#eef2ff;color:#4338ca;padding:2px 8px;border-radius:8px;font-weight:700}
 .cat-tp-b{background:#f1f5f9;color:#334155;padding:2px 8px;border-radius:8px;font-weight:700}
 .cat-ln-b{background:#ecfdf5;color:#047857;padding:2px 8px;border-radius:8px;font-weight:700}
-
-/* === NOT FOUND REQUEST BOX === */
 .notfound-card{background:#fff;border-radius:18px;padding:20px 16px;text-align:center;border:1.5px solid #e2e8f0;box-shadow:0 4px 16px rgba(0,0,0,.06);margin:10px 0}
 
-/* === DETAILS PAGE NEON LIGHTING & GLOW === */
+/* === DETAILS PAGE + 2-COLUMN BUTTONS + SEASON & EPISODE BOXES + DISCLAIMER === */
 .det-hdr{background:linear-gradient(90deg,#ffffff,#f5f3ff,#ffffff);padding:12px 14px;display:flex;align-items:center;gap:12px;border-bottom:1.5px solid rgba(124,58,237,.28);box-shadow:0 4px 18px rgba(124,58,237,.18);position:sticky;top:0;z-index:95}
 .det-hdr b{background:linear-gradient(90deg,#4f46e5,#9333ea,#ec4899);-webkit-background-clip:text;-webkit-text-fill-color:transparent;animation:neonTextGlow 3s ease-in-out infinite}
 .back-btn{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#eef2ff,#e0e7ff);color:#4f46e5;border:1.5px solid rgba(99,102,241,.45);font-size:18px;font-weight:700;cursor:pointer;box-shadow:0 0 12px rgba(99,102,241,.35)}
@@ -6195,14 +6875,18 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 .p-dl{flex:1.25;background:linear-gradient(90deg,#4f46e5,#7c3aed,#06b6d4);background-size:200% 200%;border:1.5px solid rgba(255,255,255,.35);color:#fff;padding:11px;border-radius:25px;font-weight:700;cursor:pointer}
 .p-save{flex:1;background:linear-gradient(135deg,#fffbeb,#fef3c7);border:1.5px solid #fbbf24;color:#d97706;padding:11px;border-radius:25px;font-weight:700;cursor:pointer}
 .sel-box{background:linear-gradient(180deg,#f8fafc,#f5f3ff);border:1.5px solid rgba(124,58,237,.35);border-radius:16px;padding:14px;margin-bottom:14px}
-.q-grid{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.q-btn{background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border:1px solid rgba(255,255,255,.3);padding:10px 15px;border-radius:12px;font-size:13px;font-weight:700;cursor:pointer}
+.q-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:8px}
+.q-btn{width:100%;background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border:1px solid rgba(255,255,255,.3);padding:10px 8px;border-radius:12px;font-size:12.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;text-align:center}
 .lang-sel-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:8px 0 12px 0}
 .lang-sel-grid.one{grid-template-columns:1fr}
 .lang-big-btn{background:#fff;border:2px solid #a5b4fc;color:#1e293b;padding:13px 12px;border-radius:14px;font-size:14.5px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:7px}
 .lang-big-btn.active{background:linear-gradient(90deg,#4f46e5,#7c3aed,#ec4899);background-size:200% 200%;color:#fff;border-color:transparent}
-.s-tab{flex:0 0 auto;width:max-content;background:#fff;border:1.5px solid #a5b4fc;color:#334155;padding:7px 14px;border-radius:10px;font-size:12.5px;font-weight:700;cursor:pointer;white-space:nowrap}.s-tab.active{background:linear-gradient(90deg,#111827,#4f46e5,#7c3aed);color:#fff;border-color:#6366f1}
-.ep-card{background:#fff;border:1.5px solid rgba(124,58,237,.25);border-radius:12px;padding:11px;margin-top:9px}
+.season-box{background:#fff;border:1.5px solid rgba(99,102,241,.35);border-radius:14px;padding:10px;margin-bottom:10px;box-shadow:0 2px 10px rgba(79,70,229,.08)}
+.season-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.s-tab{width:100%;background:#f8fafc;border:1.5px solid #a5b4fc;color:#334155;padding:9px 10px;border-radius:11px;font-size:12.5px;font-weight:700;cursor:pointer;text-align:center}.s-tab.active{background:linear-gradient(90deg,#111827,#4f46e5,#7c3aed);color:#fff;border-color:#6366f1}
+.ep-card{background:#fff;border:1.5px solid rgba(124,58,237,.32);border-radius:14px;padding:12px;margin-top:10px;box-shadow:0 3px 12px rgba(124,58,237,.08)}
+.ep-hdr{display:flex;justify-content:space-between;align-items:center;font-size:13.5px;font-weight:700;color:#1e1b4b;padding-bottom:6px;border-bottom:1px dashed #e2e8f0}
+.disc-box{background:#f8fafc;border:1px solid #cbd5e1;border-left:4px solid #f59e0b;color:#475569;border-radius:12px;padding:10px 12px;font-size:11.5px;line-height:1.5;margin-bottom:14px}
 .rate-c{background:linear-gradient(90deg,#fffbeb,#fef3c7);border:1.5px solid #fbbf24;border-radius:14px;padding:11px 14px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;font-size:13px;font-weight:700}.star-b{font-size:22px;color:#cbd5e1;background:none;border:none;cursor:pointer;padding:0 2px}.star-b.lit{color:#f59e0b}
 .cmt-sec{background:#fff;margin-top:10px;padding:14px 16px 80px 16px;border-top:1.5px solid rgba(124,58,237,.18)}.cmt-sec h4{color:#4f46e5}
 .cmt-row{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid #f1f5f9}
@@ -6210,6 +6894,13 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
 .cmt-uid{display:inline-block;background:#eef2ff;color:#4f46e5;font-size:10px;font-weight:700;padding:1px 6px;border-radius:8px;margin-left:4px}
 .cmt-bar{position:fixed;bottom:0;left:0;width:100%;background:#fff;padding:10px 14px;border-top:1.5px solid rgba(124,58,237,.28);display:none;gap:10px;z-index:120}.cmt-bar input{flex:1;background:#f1f5f9;border:1.5px solid #cbd5e1;border-radius:22px;padding:10px 16px;outline:none;font-size:14px}.cmt-bar button{width:42px;height:42px;border-radius:50%;background:linear-gradient(135deg,#4f46e5,#ec4899);color:#fff;border:none;font-size:16px;cursor:pointer}
 .card-box{background:#fff;border-radius:16px;padding:16px;margin:12px 14px;box-shadow:0 3px 12px rgba(124,58,237,.08);border:1px solid #e2e8f0}.btn-p{width:100%;background:linear-gradient(90deg,#6c5ce7,#4f46e5,#ec4899);background-size:200% 200%;color:#fff;border:none;padding:11px;border-radius:12px;font-weight:700;font-size:14px;cursor:pointer}
+
+.pop-timer-card{background:linear-gradient(135deg,#1e1b4b,#312e81,#4c1d95);color:#fff;border-radius:18px;padding:16px;margin:12px 14px;box-shadow:0 8px 24px rgba(79,70,229,.3);border:1.5px solid rgba(167,139,250,.45);display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer}
+.pop-clk-ico{width:52px;height:52px;border-radius:16px;background:rgba(255,255,255,.15);display:flex;align-items:center;justify-content:center;font-size:28px;flex-shrink:0;animation:floatLogo 2s ease-in-out infinite}
+.pop-clk-num{font-size:40px;font-weight:800;color:#4f46e5;margin:6px 0;font-variant-numeric:tabular-nums}
+.pop-prog-w{width:100%;height:8px;background:#e2e8f0;border-radius:10px;overflow:hidden;margin:8px 0 12px 0}
+.pop-prog-f{height:100%;width:0%;background:linear-gradient(90deg,#4f46e5,#ec4899,#06b6d4);transition:width .3s ease}
+.pop-banners-box{margin-top:12px;border:1px solid #e2e8f0;border-radius:14px;background:#0f172a;padding:8px;max-height:240px;overflow-y:auto}
 
 .tools-hero{text-align:center;padding:12px 14px 4px 14px}.tools-stats{display:flex;gap:10px;padding:10px 14px}.t-stat{flex:1;background:#fff;border-radius:16px;padding:12px 8px;text-align:center;box-shadow:0 3px 10px rgba(0,0,0,.05)}.t-stat b{font-size:20px;display:block}
 .t-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:4px 14px 10px 14px}.t-card{background:#fff;border-radius:18px;padding:14px;position:relative;overflow:hidden;box-shadow:0 4px 14px rgba(124,58,237,.1);cursor:pointer;border:1px solid #e2e8f0}
@@ -6274,12 +6965,16 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
   <div class="live-bar"><div class="live-pill"><span class="live-dot"></span> LIVE</div><div class="marquee-wrap"><div class="marquee-txt" id="marquee-txt">{{ marquee_text }}</div></div></div>
   <div class="search-box-wrap" id="search-drawer">
     <div class="s-inp-row">
-      <input type="text" id="search-inp" class="s-input" placeholder="Search movies / series..." onkeyup="onSearchKeyUp(event)">
+      <div class="s-inp-wrap">
+        <input type="text" id="search-inp" class="s-input" style="padding-right:38px;" placeholder="Search movies / series..." onfocus="onSearchFocus()" oninput="onSearchInput()" onkeyup="onSearchKeyUp(event)">
+        <button type="button" id="search-clear-btn" class="s-clr-x" onclick="clearSearchInput()">✕</button>
+      </div>
       <button class="btn-p" style="width:auto;padding:10px 14px;flex-shrink:0;" onclick="commitSearchAction()">🔍</button>
+      <button type="button" class="s-close-btn" onclick="closeSearchDrawer()">✕</button>
     </div>
     <div class="sh-wrap" id="sh-wrap">
       <div class="sh-hdr"><span id="sh-title">🕒 Recent Searches</span><button class="sh-clr" id="sh-clr-btn" onclick="clearSearchHistory()">🗑 Clear</button></div>
-      <div class="sh-chips" id="sh-chips"></div>
+      <div class="sh-list" id="sh-chips"></div>
     </div>
   </div>
 </div>
@@ -6327,6 +7022,19 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
   <button id="ad-action-btn" class="btn-p" style="display:none;"></button>
 </div></div>
 
+<div id="pop-timer-modal" class="modal-ov"><div class="modal-card" style="max-width:410px;">
+  <button onclick="closePopTimerModal()" style="position:absolute;top:12px;right:14px;background:#f1f5f9;border:none;width:30px;height:30px;border-radius:50%;font-size:16px;cursor:pointer;">✕</button>
+  <div style="font-size:42px;margin-bottom:2px;">⏰</div>
+  <h3 id="pop-m-title" style="margin:0 0 4px 0;color:#1e1b4b;">Timer Coin</h3>
+  <div id="pop-m-sub" style="font-size:12.5px;color:#64748b;"></div>
+  <div class="pop-clk-num" id="pop-clk-num">00:00</div>
+  <div class="pop-prog-w"><div class="pop-prog-f" id="pop-prog-f"></div></div>
+  <div id="pop-status-txt" style="font-size:13px;font-weight:700;color:#475569;margin-bottom:10px;"></div>
+  <button id="pop-resume-btn" class="btn-p" style="display:none;background:linear-gradient(90deg,#ff512f,#dd2476);margin-bottom:8px;" onclick="resumePopTimer()">▶️ Click Ad &amp; Resume Timer</button>
+  <button id="pop-claim-btn" class="btn-p" style="display:none;background:linear-gradient(90deg,#10b981,#059669);margin-bottom:8px;" onclick="claimPopCoins()">🎉 Claim Timer Coins</button>
+  <div class="pop-banners-box" id="pop-banners-area"></div>
+</div></div>
+
 <div id="inapp-ad-ov" class="inapp-ad-ov">
   <div class="inapp-ad-hdr">
     <button type="button" id="inapp-ad-back" class="inapp-back-btn">❮ Back</button>
@@ -6338,7 +7046,7 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
   </div>
   <div class="inapp-ad-body">
     <div id="inapp-ad-loader" class="inapp-ad-loader">⏳ Loading ad...</div>
-    <iframe id="inapp-ad-frame" class="inapp-ad-frame" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer"></iframe>
+    <iframe id="inapp-ad-frame" class="inapp-ad-frame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer"></iframe>
   </div>
 </div>
 
@@ -6375,7 +7083,7 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
   </div>
   <div class="det-body">
     <h2 class="det-title" id="det-title"></h2><div class="d-tags" id="det-tags"></div>
-    <div class="stats-r"><div class="stat-i">❤️<b id="det-likes">0</b><span id="lbl-like-s">Like</span></div><div class="stat-i">⬇️<b id="det-views">0</b><span id="lbl-dl-s">Download</span></div><div class="stat-i">💬<b id="det-cmts-cnt">0</b><span id="lbl-cmt-s">Comments</span></div><button class="shr-c" onclick="shareCurrent()">🔗</button></div>
+    <div class="stats-r"><div class="stat-i">❤️<b id="det-likes">0</b><span id="lbl-like-s">Like</span></div><div class="stat-i">👁️<b id="det-views">0</b><span id="lbl-dl-s">Views</span></div><div class="stat-i">💬<b id="det-cmts-cnt">0</b><span id="lbl-cmt-s">Comments</span></div><button class="shr-c" onclick="shareCurrent()">🔗</button></div>
     <div class="tip-ban" id="det-tip-ban">💡 Tap the button below to download easily</div>
     <button class="tut-btn" id="tut-toggle-btn" onclick="toggleInlineTutorial()">❓ Need help? Watch the tutorial</button>
     <div class="tut-box" id="inline-tut-box">
@@ -6386,6 +7094,7 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
     </div>
     <div class="act-r"><button class="p-like" id="btn-like" onclick="likeCurrent()">🤍 Like</button><button class="p-dl" id="btn-dl-main" onclick="scrollToDownload()">⬇️ Download</button><button class="p-save" id="btn-save" onclick="saveCurrent()">🔖 Save</button></div>
     <div id="det-selector-area"></div>
+    <div class="disc-box" id="det-disclaimer"></div>
     <div class="rate-c"><span><span id="lbl-rate-it">Rate it:</span> <span id="star-row"></span></span><span id="rate-avg">⭐ 0.0 (0)</span></div>
   </div>
   <div class="cmt-sec"><h4 style="margin:0 0 10px 0;"><span id="lbl-cmts-h">Comments</span> (<span id="cmt-cnt-h">0</span>)</h4><div id="det-cmt-list"></div></div>
@@ -6413,6 +7122,14 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
     <h3 id="u-name" style="margin:8px 0 2px 0;">User</h3><div style="font-size:12px;color:#64748b;">ID: <span id="u-id"></span></div>
     <div id="u-prem-status" style="display:inline-block;margin-top:8px;padding:4px 12px;border-radius:14px;font-size:12px;font-weight:700;background:#f1f5f9;">👤 Regular Member</div>
     <div id="u-prem-exp" style="font-size:11.5px;color:#d97706;margin-top:4px;"></div><h2 style="margin:12px 0 0 0;color:#4f46e5;">🪙 <span id="u-bal">0</span> <span id="lbl-coins-u">Coins</span></h2>
+  </div>
+  <div class="pop-timer-card" onclick="openPopTimerModal()">
+    <div class="pop-clk-ico">⏰</div>
+    <div style="flex:1;min-width:0;">
+      <div id="pop-card-t" style="font-size:15.5px;font-weight:800;">⏰ Timer Coin</div>
+      <div id="pop-card-sub" style="font-size:12px;color:#e0e7ff;margin-top:2px;">Watch ads &amp; earn bonus coins!</div>
+    </div>
+    <div style="background:rgba(255,255,255,.2);padding:7px 12px;border-radius:12px;font-size:12px;font-weight:800;white-space:nowrap;" id="pop-card-btn">Start ❯</div>
   </div>
   <div class="card-box"><h4 id="ref-h" style="margin:0 0 8px 0;">🎁 Refer &amp; Earn ({{ ref_coin }} Coins)</h4><div style="display:flex;gap:8px;"><input type="text" id="ref-inp" class="s-input" readonly><button id="ref-copy-btn" class="btn-p" style="width:auto;padding:0 16px;" onclick="copyRef()">Copy</button></div></div>
   <div class="card-box"><h3 id="req-h" style="margin:0 0 8px 0;">📥 Movie / Series Request</h3><div style="display:flex;gap:8px;"><input type="text" id="req-inp" class="s-input" placeholder="Pushpa 2 (2024)"><button id="req-send-btn" class="btn-p" style="width:auto;padding:0 16px;" onclick="sendMovieRequest()">Send</button></div></div>
@@ -6448,7 +7165,7 @@ button:active,.cat-pill:active,.lang-pill:active,.nav-i:active,.watch-pill:activ
   <div class="nav-i" data-tab="tools" onclick="switchTab('tools', this)"><span>🛠️</span><small id="nav-t-tools">Tools</small></div>
   <div class="nav-i" data-tab="upcoming" onclick="switchTab('upcoming', this)"><span>📅</span><small id="nav-t-upc">Upcoming</small></div>
   <div class="nav-i" data-tab="profile" onclick="switchTab('profile', this)"><div class="av-badge" id="nav-av">U</div><small id="nav-t-prof">Profile</small></div>
-</div>
+</div>    
 <script>
 const tg=window.Telegram?.WebApp;
 const botUsername="{{ bot_username }}", siteName="{{ site_name }}", recGroupLink={{ rec_group_link_json | safe }};
@@ -6472,11 +7189,12 @@ const I18N={
     loading:'Loading movies & series...',
     searchPh:'🔍 Search movies or series (English / বাংলা)...',
     recentSearch:'🕒 Recent Searches', clear:'🗑 Clear',
+    ytEmptyHint:'Type any letter (e.g. A) to live search movies & series...',
     all:'All', allLangs:'All Languages',
     catalogBtn:'📋 Uploaded Movies & Series List (Year-wise)',
     catalogHdr:'📋 Year-wise Movie & Series List',
     allYears:'All Years', other:'Other',
-    topAll:'🔥 Top Movies & Series', topMov:'🔥 Top Movies', topSer:'🔥 Top Series',
+    topAll:'🔥 Top Movies & Series (Most Viewed)', topMov:'🔥 Top Movies (Most Viewed)', topSer:'🔥 Top Series (Most Viewed)',
     badgeNew:'🆕 New', badgeMov:'🎬 Movie', badgeSer:'📺 Series', badgeVip:'💎 VIP',
     badgeSaved:'🔖 Saved', badgeWatched:'🕒 Watched', badgeUpc:'📅 UPCOMING', badgePromo:'⭐ PROMO',
     watchNow:'Watch Now', loadMore:'⬇️ Load More (+10)', remaining:'more',
@@ -6485,13 +7203,14 @@ const I18N={
     notFoundT:'😕 No movie or series found!',
     notFoundSub:'Not uploaded yet or wrong spelling? Request Admin directly below:',
     reqBtn:'📥 Request to Admin', reqPh:'Movie / Series name...',
-    detHdr:'✨ Video Details', like:'Like', liked:'Liked', dl:'Download', save:'Save', saved:'Saved', cmts:'Comments',
+    detHdr:'✨ Video Details', like:'Like', liked:'Liked', dl:'Download', views:'Views', save:'Save', saved:'Saved', cmts:'Comments',
     tipBan:'💡 Tap the button below to download easily',
+    disclaimer:'⚠️ Disclaimer: We do not host any files on our servers. All files and links are collected from third-party websites and public sources on the internet.',
     tutShow:'❓ Need help? Watch the tutorial', tutHide:'🔼 Hide tutorial video',
     tutLoad:'⏳ Loading tutorial video...', tutErr:'⚠️ Video taking time to load, or get it in Telegram below.',
     tutTg:'📲 Get Tutorial Video in Telegram',
     selLang:'🌐 Select Language', selLangHint:'👆 Tap a language above to see download links.',
-    selSsn:'📺 Select Season & Episode', selQual:'🎞 Select Quality', dlMov:'⬇️ Download Movie',
+    selSsn:'📦 Select Season', selEp:'🎬 Episodes', selQual:'🎞 Select Quality', dlMov:'⬇️ Download Movie',
     noEpLang:'No episodes added in this language yet.', noQLang:'No qualities added in this language yet.',
     rateIt:'Rate it:', cmtPh:'Add a public comment...', noCmts:'No comments yet.',
     favH:'🔖 Saved Favorites', histH:'🕒 Watch History', noFav:'No saved favorites yet!', noHist:'No watch history yet!',
@@ -6499,6 +7218,9 @@ const I18N={
     ts1:'Total Tools', ts2:'Newly added', ts3:'Free to use',
     upcH:'📅 Upcoming Upload Schedule', promoH:'⭐ Featured Promotions', noUpc:'No upcoming schedule yet!', release:'Release',
     regMem:'👤 Regular Member', premMem:'💎 Premium Member', expiry:'Expiry', coins:'Coins',
+    popCardT:'⏰ Timer Coin (Popunder & Ads)', popCardSub:'Tap clock to view ads & earn bonus coins!', popStart:'Start ❯',
+    popPaused:'⏸️ Timer paused! Tap the button below to open ad & resume:', popRunning:'⏳ Timer running — stay here & view the ads below...',
+    popResume:'▶️ Click Ad & Resume Timer', popClaim:'🎉 Claim Timer Coins', popDone:'✅ Time completed! Claim your reward below:',
     refH:`🎁 Refer & Earn (${refCoinVal} Coins)`, copy:'Copy', reqH:'📥 Movie / Series Request', send:'Send',
     redH:'🎟 Redeem Code', redeem:'Redeem', vipH:'👑 Buy VIP / Coins',
     ptabCoin:'Redeem Coin', ptabBkash:'Bkash Coin', ptabUsd:'USD Coin', exchange:'Exchange', buyNow:'Buy Now',
@@ -6518,7 +7240,7 @@ const I18N={
     ageY:'✅ Yes, I am 18+ years old', ageN:'❌ No, Go Back',
     unlockH:'Unlock File', unlockP:'Do not go back before the ad finishes, or you must watch it again:',
     adH:'🚀 Ad Verification', adMsg:'Do not go back before timer finishes, otherwise no coin/video will be rewarded.',
-    adCancel:'⚠️ Ad cancelled! Nothing unlocked, please watch again.', adContinue:'✅ Continue', adRetry:'🔗 Click Ad Again',
+    adCancel:'⚠️ Ad cancelled! Timer stopped. Tap Retry to view a new ad.', adContinue:'✅ Continue', adRetry:'🔗 Retry Ad (New Link)',
     adBrowser:'🔒 WebApp Ad Browser', adLoading:'⏳ Loading ad, please wait...',
     autoPub:'Auto-Upload Scheduled'
   },
@@ -6526,11 +7248,12 @@ const I18N={
     loading:'মুভি ও সিরিজ লোড হচ্ছে...',
     searchPh:'🔍 মুভি বা সিরিজ খুঁজুন (বাংলা / English)...',
     recentSearch:'🕒 সাম্প্রতিক সার্চ হিস্টোরি', clear:'🗑 সব মুছুন',
+    ytEmptyHint:'যেকোনো অক্ষর (যেমন: A) লিখলেই সাথে সাথে মুভি ও সিরিজ ভেসে উঠবে...',
     all:'সব', allLangs:'সব ভাষা',
     catalogBtn:'📋 আপলোডকৃত মুভি ও সিরিজ লিস্ট (সাল অনুযায়ী)',
     catalogHdr:'📋 সাল-ভিত্তিক মুভি ও সিরিজ লিস্ট',
     allYears:'সব সাল', other:'অন্যান্য',
-    topAll:'🔥 সেরা মুভি ও সিরিজ', topMov:'🔥 সেরা মুভি', topSer:'🔥 সেরা সিরিজ',
+    topAll:'🔥 সেরা মুভি ও সিরিজ (সবচেয়ে বেশি ভিউ)', topMov:'🔥 সেরা মুভি (বেশি ভিউ)', topSer:'🔥 সেরা সিরিজ (বেশি ভিউ)',
     badgeNew:'🆕 নতুন', badgeMov:'🎬 মুভি', badgeSer:'📺 সিরিজ', badgeVip:'💎 ভিআইপি',
     badgeSaved:'🔖 সেভড', badgeWatched:'🕒 দেখা হয়েছে', badgeUpc:'📅 আপকামিং', badgePromo:'⭐ প্রোমো',
     watchNow:'এখনই দেখুন', loadMore:'⬇️ আরও ১০টি লোড করুন (+10)', remaining:'টি বাকি',
@@ -6539,13 +7262,14 @@ const I18N={
     notFoundT:'😕 এই নামে কোনো মুভি বা সিরিজ পাওয়া যায়নি!',
     notFoundSub:'নাম ভুল লিখেছেন অথবা এখনো আপলোড হয়নি? নিচ থেকে অ্যাডমিনকে রিকোয়েস্ট পাঠান:',
     reqBtn:'📥 অ্যাডমিনকে রিকোয়েস্ট পাঠান', reqPh:'মুভি বা সিরিজের নাম...',
-    detHdr:'✨ ভিডিও ডিটেইলস', like:'লাইক', liked:'লাইকড', dl:'ডাউনলোড', save:'সেভ', saved:'সেভড', cmts:'কমেন্ট',
+    detHdr:'✨ ভিডিও ডিটেইলস', like:'লাইক', liked:'লাইকড', dl:'ডাউনলোড', views:'ভিউ', save:'সেভ', saved:'সেভড', cmts:'কমেন্ট',
     tipBan:'💡 সহজে ডাউনলোড করতে নিচের বাটনে ট্যাপ করুন',
+    disclaimer:'⚠️ ডিসক্লেইমার: এই ফাইলগুলো আমরা নিজেরা হোস্ট করি না। সকল ফাইল ও তথ্য ইন্টারনেটের বিভিন্ন থার্ড-পার্টি সাইট ও পাবলিক সোর্স থেকে সংগ্রহ করে দেখানো হয়েছে।',
     tutShow:'❓ সাহায্য লাগবে? টিউটোরিয়াল দেখুন', tutHide:'🔼 টিউটোরিয়াল লুকান',
     tutLoad:'⏳ টিউটোরিয়াল ভিডিও লোড হচ্ছে...', tutErr:'⚠️ ভিডিও লোড হতে সময় নিচ্ছে, অথবা নিচের বাটন থেকে টেলিগ্রামে দেখুন।',
     tutTg:'📲 টেলিগ্রামে টিউটোরিয়াল ভিডিও নিন',
     selLang:'🌐 ভাষা সিলেক্ট করুন', selLangHint:'👆 ডাউনলোড লিংক দেখতে উপরের ভাষায় ক্লিক করুন।',
-    selSsn:'📺 সিজন ও এপিসোড সিলেক্ট করুন', selQual:'🎞 কোয়ালিটি সিলেক্ট করুন', dlMov:'⬇️ মুভি ডাউনলোড করুন',
+    selSsn:'📦 সিজন সিলেক্ট করুন', selEp:'🎬 এপিসোড লিস্ট', selQual:'🎞 কোয়ালিটি সিলেক্ট করুন', dlMov:'⬇️ মুভি ডাউনলোড করুন',
     noEpLang:'এই ভাষায় এখনো কোনো এপিসোড অ্যাড করা হয়নি।', noQLang:'এই ভাষায় এখনো কোনো কোয়ালিটি অ্যাড করা হয়নি।',
     rateIt:'রেটিং দিন:', cmtPh:'একটি কমেন্ট লিখুন...', noCmts:'এখনো কোনো কমেন্ট নেই।',
     favH:'🔖 সেভ করা ফেভারিট', histH:'🕒 ওয়াচ হিস্টোরি', noFav:'কোনো ফেভারিট ভিডিও সেভ করা নেই!', noHist:'কোনো ওয়াচ হিস্টোরি নেই!',
@@ -6553,6 +7277,9 @@ const I18N={
     ts1:'মোট টুলস', ts2:'নতুন যোগ', ts3:'ফ্রি ব্যবহার',
     upcH:'📅 আপকামিং আপলোড শিডিউল', promoH:'⭐ ফিচার্ড প্রোমোশন', noUpc:'কোনো আপকামিং শিডিউল নেই!', release:'রিলিজ',
     regMem:'👤 রেগুলার মেম্বার', premMem:'💎 প্রিমিয়াম মেম্বার', expiry:'মেয়াদ', coins:'কয়েন',
+    popCardT:'⏰ Timer Coin (ঘড়ি ও অ্যাড)', popCardSub:'ঘড়িতে ক্লিক করে অ্যাড দেখুন ও কয়েন আয় করুন!', popStart:'শুরু করুন ❯',
+    popPaused:'⏸️ টাইমার দাঁড়িয়ে গেছে! পুনরায় চালু করতে নিচের বাটনে (অ্যাড) ক্লিক করুন:', popRunning:'⏳ টাইমার চলছে — নিচের ব্যানার ও পপান্ডার অ্যাড দেখুন...',
+    popResume:'▶️ অ্যাডে ক্লিক করে টাইমার চালু করুন', popClaim:'🎉 কয়েন ক্লেইম করুন', popDone:'✅ সময় সম্পন্ন হয়েছে! নিচে ক্লিক করে কয়েন নিন:',
     refH:`🎁 রেফার করে আয় (${refCoinVal} কয়েন)`, copy:'কপি', reqH:'📥 মুভি / সিরিজ রিকোয়েস্ট', send:'পাঠান',
     redH:'🎟 রিডিম কোড', redeem:'রিডিম', vipH:'👑 ভিআইপি / কয়েন কিনুন',
     ptabCoin:'কয়েন দিয়ে', ptabBkash:'বিকাশ কয়েন', ptabUsd:'ডলার কয়েন', exchange:'বদলান', buyNow:'কিনুন',
@@ -6572,7 +7299,7 @@ const I18N={
     ageY:'✅ হ্যাঁ, আমার বয়স ১৮+ বছর', ageN:'❌ না, ফিরে যান',
     unlockH:'ফাইল আনলক করুন', unlockP:'অ্যাড শেষ না হওয়া পর্যন্ত ব্যাক করবেন না, নইলে পুনরায় অ্যাড দেখতে হবে:',
     adH:'🚀 অ্যাড ভেরিফিকেশন', adMsg:'সময় শেষ না হওয়া পর্যন্ত ব্যাক করবেন না, নইলে কোনো কয়েন/ভিডিও পাবেন না।',
-    adCancel:'⚠️ অ্যাড বাতিল করা হয়েছে! কিছুই আনলক হয়নি, আবার দেখুন।', adContinue:'✅ এগিয়ে যান', adRetry:'🔗 পুনরায় অ্যাডে ক্লিক করুন',
+    adCancel:'⚠️ সময়ের আগেই ব্যাক করেছেন! টাইমার বন্ধ হয়েছে, নতুন অ্যাড দেখতে Retry চাপুন।', adContinue:'✅ এগিয়ে যান', adRetry:'🔗 পুনরায় নতুন অ্যাড দেখুন',
     adBrowser:'🔒 ওয়েবঅ্যাপ অ্যাড ব্রাউজার', adLoading:'⏳ অ্যাড লোড হচ্ছে, অপেক্ষা করুন...',
     autoPub:'অটো আপলোড নির্ধারিত'
   },
@@ -6580,11 +7307,12 @@ const I18N={
     loading:'मूवी और सीरीज़ लोड हो रही हैं...',
     searchPh:'🔍 मूवी या सीरीज़ खोजें (English / বাংলা / हिन्दी)...',
     recentSearch:'🕒 हाल की खोज', clear:'🗑 साफ़ करें',
+    ytEmptyHint:'कोई भी अक्षर (जैसे: A) लिखते ही मूवी और सीरीज़ लाइव दिखेंगी...',
     all:'सभी', allLangs:'सभी भाषाएँ',
     catalogBtn:'📋 अपलोड की गई मूवी और सीरीज़ लिस्ट (साल के अनुसार)',
     catalogHdr:'📋 साल के अनुसार मूवी और सीरीज़ लिस्ट',
     allYears:'सभी साल', other:'अन्य',
-    topAll:'🔥 टॉप मूवी और सीरीज़', topMov:'🔥 टॉप मूवी', topSer:'🔥 टॉप सीरीज़',
+    topAll:'🔥 टॉप मूवी और सीरीज़ (सबसे ज़्यादा व्यूज़)', topMov:'🔥 टॉप मूवी (ज़्यादा व्यूज़)', topSer:'🔥 टॉप सीरीज़ (ज़्यादा व्यूज़)',
     badgeNew:'🆕 नया', badgeMov:'🎬 मूवी', badgeSer:'📺 सीरीज़', badgeVip:'💎 वीआईपी',
     badgeSaved:'🔖 सेव्ड', badgeWatched:'🕒 देखा गया', badgeUpc:'📅 आने वाली', badgePromo:'⭐ प्रोमो',
     watchNow:'अभी देखें', loadMore:'⬇️ और 10 लोड करें (+10)', remaining:'बाकी',
@@ -6593,13 +7321,14 @@ const I18N={
     notFoundT:'😕 इस नाम से कोई मूवी या सीरीज़ नहीं मिली!',
     notFoundSub:'गलत नाम लिखा है या अभी अपलोड नहीं हुई? नीचे से एडमिन को रिक्वेस्ट भेजें:',
     reqBtn:'📥 एडमिन को रिक्वेस्ट भेजें', reqPh:'मूवी / सीरीज़ का नाम...',
-    detHdr:'✨ वीडियो विवरण', like:'लाइक', liked:'लाइक्ड', dl:'डाउनलोड', save:'सेव', saved:'सेव्ड', cmts:'कमेंट्स',
+    detHdr:'✨ वीडियो विवरण', like:'लाइक', liked:'लाइक्ड', dl:'डाउनलोड', views:'व्यूज़', save:'सेव', saved:'सेव्ड', cmts:'कमेंट्स',
     tipBan:'💡 आसानी से डाउनलोड करने के लिए नीचे बटन दबाएं',
+    disclaimer:'⚠️ अस्वीकरण: हम अपनी साइट पर कोई फ़ाइल होस्ट नहीं करते हैं। सभी फ़ाइलें इंटरनेट की थर्ड-पार्टी साइटों और सार्वजनिक स्रोतों से एकत्र की गई हैं।',
     tutShow:'❓ मदद चाहिए? ट्यूटोरियल देखें', tutHide:'🔼 ट्यूटोरियल छुपाएं',
     tutLoad:'⏳ ट्यूटोरियल वीडियो लोड हो रहा है...', tutErr:'⚠️ लोड होने में समय लग रहा है, या नीचे टेलीग्राम में पाएं।',
     tutTg:'📲 टेलीग्राम में ट्यूटोरियल वीडियो पाएं',
     selLang:'🌐 भाषा चुनें', selLangHint:'👆 डाउनलोड लिंक देखने के लिए ऊपर भाषा चुनें।',
-    selSsn:'📺 सीज़न और एपिसोड चुनें', selQual:'🎞 क्वालिटी चुनें', dlMov:'⬇️ मूवी डाउनलोड करें',
+    selSsn:'📦 सीज़न चुनें', selEp:'🎬 एपिसोड्स', selQual:'🎞 क्वालिटी चुनें', dlMov:'⬇️ मूवी डाउनलोड करें',
     noEpLang:'इस भाषा में अभी कोई एपिसोड नहीं है।', noQLang:'इस भाषा में अभी कोई क्वालिटी नहीं है।',
     rateIt:'रेटिंग दें:', cmtPh:'कमेंट लिखें...', noCmts:'अभी कोई कमेंट नहीं है।',
     favH:'🔖 सेव्ड पसंदीदा', histH:'🕒 देखने का इतिहास', noFav:'कोई पसंदीदा वीडियो सेव नहीं है!', noHist:'कोई देखने का इतिहास नहीं है!',
@@ -6607,6 +7336,9 @@ const I18N={
     ts1:'कुल टूल्स', ts2:'नए जोड़े गए', ts3:'मुफ़्त उपयोग',
     upcH:'📅 आने वाले अपलोड शेड्यूल', promoH:'⭐ विशेष प्रमोशन', noUpc:'कोई आने वाला शेड्यूल नहीं है!', release:'रिलीज़',
     regMem:'👤 रेगुलर मेंबर', premMem:'💎 प्रीमियम मेंबर', expiry:'समाप्ति', coins:'कॉइन',
+    popCardT:'⏰ Timer Coin (घड़ी और विज्ञापन)', popCardSub:'घड़ी पर क्लिक करें, विज्ञापन देखें और कॉइन कमाएं!', popStart:'शुरू करें ❯',
+    popPaused:'⏸️ टाइमर रुक गया है! फिर से शुरू करने के लिए नीचे विज्ञापन पर क्लिक करें:', popRunning:'⏳ टाइमर चल रहा है — नीचे दिए विज्ञापन देखें...',
+    popResume:'▶️ विज्ञापन पर क्लिक कर टाइमर शुरू करें', popClaim:'🎉 कॉइन क्लेम करें', popDone:'✅ समय पूरा हुआ! नीचे क्लिक करके कॉइन लें:',
     refH:`🎁 रेफर करें और कमाएं (${refCoinVal} कॉइन)`, copy:'कॉपी', reqH:'📥 मूवी / सीरीज़ रिक्वेस्ट', send:'भेजें',
     redH:'🎟 रिडीम कोड', redeem:'रिडीम', vipH:'👑 वीआईपी / कॉइन खरीदें',
     ptabCoin:'कॉइन से', ptabBkash:'बिकाश कॉइन', ptabUsd:'यूएसडी कॉइन', exchange:'बदलें', buyNow:'खरीदें',
@@ -6626,7 +7358,7 @@ const I18N={
     ageY:'✅ हाँ, मेरी उम्र 18+ वर्ष है', ageN:'❌ नहीं, वापस जाएं',
     unlockH:'फ़ाइल अनलॉक करें', unlockP:'विज्ञापन समाप्त होने से पहले वापस न जाएं:',
     adH:'🚀 विज्ञापन सत्यापन', adMsg:'टाइमर समाप्त होने से पहले वापस न जाएं, अन्यथा कोई कॉइन/वीडियो नहीं मिलेगा।',
-    adCancel:'⚠️ विज्ञापन रद्द! कुछ भी अनलॉक नहीं हुआ, फिर से देखें।', adContinue:'✅ आगे बढ़ें', adRetry:'🔗 फिर से विज्ञापन पर क्लिक करें',
+    adCancel:'⚠️ समय से पहले वापस आए! टाइमर बंद है, नया विज्ञापन देखने के लिए Retry दबाएं।', adContinue:'✅ आगे बढ़ें', adRetry:'🔗 फिर से नया विज्ञापन देखें',
     adBrowser:'🔒 वेबऐप विज्ञापन ब्राउज़र', adLoading:'⏳ विज्ञापन लोड हो रहा है...',
     autoPub:'ऑटो-अपलोड निर्धारित'
   }
@@ -6715,8 +7447,9 @@ function applySiteTranslations(){
   setTxt('cat-pg-hdr',T('catalogHdr'));
   setTxt('det-hdr-t',T('detHdr'));
   setTxt('det-blur-txt',T('tapReveal'));
-  setTxt('lbl-like-s',T('like')); setTxt('lbl-dl-s',T('dl')); setTxt('lbl-cmt-s',T('cmts'));
+  setTxt('lbl-like-s',T('like')); setTxt('lbl-dl-s',T('views')); setTxt('lbl-cmt-s',T('cmts'));
   setTxt('det-tip-ban',T('tipBan'));
+  setTxt('det-disclaimer',T('disclaimer'));
   const box=document.getElementById('inline-tut-box');
   setTxt('tut-toggle-btn',(box&&box.style.display==='block')?T('tutHide'):T('tutShow'));
   setTxt('tut-tg-btn',T('tutTg'));
@@ -6729,6 +7462,7 @@ function applySiteTranslations(){
   setTxt('ts-1',T('ts1')); setTxt('ts-2',T('ts2')); setTxt('ts-3',T('ts3'));
   setTxt('upc-sec-h',T('upcH')); setTxt('promo-sec-h',T('promoH'));
   setTxt('lbl-coins-u',T('coins'));
+  setTxt('pop-card-t',T('popCardT')); setTxt('pop-card-sub',T('popCardSub')); setTxt('pop-card-btn',T('popStart'));
   setTxt('ref-h',T('refH')); setTxt('ref-copy-btn',T('copy'));
   setTxt('req-h',T('reqH')); setTxt('req-send-btn',T('send'));
   setTxt('red-h',T('redH')); setTxt('red-btn',T('redeem'));
@@ -6761,7 +7495,7 @@ function applySiteTranslations(){
   if(document.getElementById('page-profile').classList.contains('active')){applyUserStateUI();if(earnState)renderEarnUI();}
 }
 
-/* === BANGLA / HINDI TO ENGLISH PHONETIC SEARCH (WITHOUT SHOWING BANGLA ON SITE) === */
+/* === BANGLA / HINDI TO ENGLISH PHONETIC SEARCH + 1-CHARACTER LIVE SEARCH === */
 const BN_MAP={'অ':'o','আ':'a','ই':'i','ঈ':'i','উ':'u','ঊ':'u','ঋ':'ri','এ':'e','ঐ':'oi','ও':'o','ঔ':'ou','া':'a','ি':'i','ী':'i','ু':'u','ূ':'u','ৃ':'ri','ে':'e','ৈ':'oi','ো':'o','ৌ':'ou','্':'','ং':'ng','ঃ':'h','ঁ':'n','ক':'k','খ':'kh','গ':'g','ঘ':'gh','ঙ':'ng','চ':'ch','ছ':'ch','জ':'j','ঝ':'jh','ঞ':'n','ট':'t','ঠ':'th','ড':'d','ঢ':'dh','ণ':'n','ত':'t','থ':'th','দ':'d','ধ':'dh','ন':'n','প':'p','ফ':'f','ব':'b','ভ':'v','ম':'m','য':'j','র':'r','ল':'l','শ':'sh','ষ':'sh','স':'s','হ':'h','ড়':'r','ঢ়':'rh','য়':'y','ৎ':'t','০':'0','১':'1','২':'2','৩':'3','৪':'4','৫':'5','৬':'6','৭':'7','৮':'8','৯':'9'};
 const HI_MAP={'अ':'a','आ':'a','इ':'i','ई':'i','उ':'u','ऊ':'u','ए':'e','ऐ':'ai','ओ':'o','औ':'au','ा':'a','ि':'i','ी':'i','ु':'u','ू':'u','े':'e','ै':'ai','ो':'o','ौ':'au','्':'','ं':'n','ः':'h','ँ':'n','क':'k','ख':'kh','ग':'g','घ':'gh','च':'ch','छ':'ch','ज':'j','झ':'jh','ट':'t','ठ':'th','ड':'d','ढ':'dh','ण':'n','त':'t','थ':'th','द':'d','ध':'dh','न':'n','प':'p','फ':'f','ब':'b','भ':'bh','म':'m','य':'y','र':'r','ल':'l','व':'v','श':'sh','ष':'sh','स':'s','ह':'h'};
 const PHON_WORDS={'মুভি':'','সিরিজ':'','নাটক':'','ফিল্ম':'','ফুল':'','ডাউনলোড':'','বাংলা':'','হিন্দি':'','পয়েন্ট':'point','ব্যাচেলর':'bachelor','সিজন':'season','এপিসোড':'episode','ম্যান':'man','কিং':'king','লাভ':'love','ওয়ার':'war','হাউস':'house','স্পাইডার':'spider','আয়রন':'iron','পুষ্পা':'pushpa','পুস্পা':'pushpa','পাঠান':'pathaan','জওয়ান':'jawan','তুফান':'toofan','প্রিয়তমা':'priyotoma','কেজিএফ':'kgf','আরআরআর':'rrr','বাহুবলী':'bahubali','দঙ্গল':'dangal','অ্যাভেঞ্জার্স':'avengers','এভেঞ্জার্স':'avengers','টাইটানিক':'titanic','অবতার':'avatar','জোকার':'joker','ব্যাটম্যান':'batman','সুপারম্যান':'superman','ডেডপুল':'deadpool','मूवी':'','सीरीज़':'','सीरीज':'','पुष्पा':'pushpa','पठान':'pathaan','जवान':'jawan','बाहुबली':'bahubali','दंगल':'dangal'};
@@ -6777,21 +7511,32 @@ function toLatinQuery(q){
 function skelStr(s){
   return String(s||'').toLowerCase().replace(/[^a-z0-9]/g,'').replace(/ph/g,'f').replace(/bh/g,'v').replace(/oo/g,'u').replace(/ee/g,'i').replace(/aa/g,'a').replace(/[aeiouy]+/g,'').replace(/(.)\1+/g,'$1');
 }
-function fileMatchesQuery(f, rawQ){
+function fileMatchScore(f, rawQ){
   const q=String(rawQ||'').trim().toLowerCase();
-  if(!q)return true;
+  if(!q)return 1;
   const t=(f.title||'').toLowerCase(), n=(f.name||'').toLowerCase(), cats=getFileCats(f).join(' ').toLowerCase();
-  if(t.includes(q)||n.includes(q)||cats.includes(q))return true;
-  const qLat=toLatinQuery(q);
-  if(qLat.length>=2){
-    const tLat=toLatinQuery(t);
-    if(tLat.includes(qLat))return true;
-    const qTokens=qLat.split(' ').filter(Boolean);
-    if(qTokens.length&&qTokens.every(tok=>tLat.includes(tok)||skelStr(tLat).includes(skelStr(tok))))return true;
-    const qSk=skelStr(qLat), tSk=skelStr(tLat);
-    if(qSk.length>=3&&tSk.includes(qSk))return true;
+  if(n.startsWith(q)||t.startsWith(q))return 100;
+  const words=(n+' '+t).split(/\s+/);
+  if(words.some(w=>w.startsWith(q)))return 90;
+  if(q.length===1){
+    const qLat=toLatinQuery(q);
+    if(qLat&&(n.startsWith(qLat)||t.startsWith(qLat)||words.some(w=>w.startsWith(qLat))))return 85;
+    if(t.includes(q)||n.includes(q))return 60;
+    if(qLat&&(t.includes(qLat)||n.includes(qLat)))return 55;
+    return 0;
   }
-  return false;
+  if(t.includes(q)||n.includes(q)||cats.includes(q))return 80;
+  const qLat=toLatinQuery(q);
+  if(qLat.length>=1){
+    const tLat=toLatinQuery(t);
+    if(tLat.startsWith(qLat))return 75;
+    if(tLat.includes(qLat))return 70;
+    const qTokens=qLat.split(' ').filter(Boolean);
+    if(qTokens.length&&qTokens.every(tok=>tLat.includes(tok)||skelStr(tLat).includes(skelStr(tok))))return 65;
+    const qSk=skelStr(qLat), tSk=skelStr(tLat);
+    if(qSk.length>=3&&tSk.includes(qSk))return 50;
+  }
+  return 0;
 }
 
 function brandBadgeHtml(){return brandName?`<div class="brand-mark">${brandName}</div>`:'';}
@@ -6993,26 +7738,72 @@ async function hydrateAppFast(){
   },700);
 }
 
-/* === SEARCH DRAWER + SEARCH HISTORY + DELETE + DEBOUNCE === */
+/* === YOUTUBE-STYLE SEARCH BAR + CROSS BUTTON + 1-LETTER LIVE SEARCH === */
+function updateSearchUIMode(){
+  const drawer=document.getElementById('search-drawer');
+  const inp=document.getElementById('search-inp');
+  const clrBtn=document.getElementById('search-clear-btn');
+  if(!drawer||!inp)return;
+  const isOpen=drawer.classList.contains('open');
+  const val=inp.value.trim();
+  if(clrBtn)clrBtn.style.display=inp.value.length>0?'flex':'none';
+  if(isOpen && !val){
+    document.body.classList.add('yt-search-idle');
+    renderSearchHistory();
+  } else {
+    document.body.classList.remove('yt-search-idle');
+  }
+}
 function toggleSearch(){
   const d=document.getElementById('search-drawer');
-  d.classList.toggle('open');
   if(d.classList.contains('open')){
-    renderSearchHistory();
-    document.getElementById('search-inp').focus();
-    window.scrollTo({top:0,behavior:'smooth'});
+    closeSearchDrawer();
+    return;
   }
+  switchTab('home',document.querySelector('.nav-i[data-tab="home"]'),activeType||'all');
+  d.classList.add('open');
+  updateSearchUIMode();
+  document.getElementById('search-inp').focus();
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+function closeSearchDrawer(){
+  const d=document.getElementById('search-drawer'), inp=document.getElementById('search-inp');
+  d.classList.remove('open');
+  if(inp)inp.value='';
+  document.body.classList.remove('yt-search-idle');
+  const clrBtn=document.getElementById('search-clear-btn');
+  if(clrBtn)clrBtn.style.display='none';
+  feedLimit=10;
+  renderFeed();
+}
+function clearSearchInput(){
+  const inp=document.getElementById('search-inp');
+  if(inp){inp.value='';inp.focus();}
+  feedLimit=10;
+  updateSearchUIMode();
+  renderFeed();
+}
+function onSearchFocus(){updateSearchUIMode();}
+function onSearchInput(){
+  updateSearchUIMode();
+  feedLimit=10;
+  renderFeed();
 }
 function renderSearchHistory(){
   const wrap=document.getElementById('sh-wrap'), chips=document.getElementById('sh-chips');
   if(!wrap||!chips)return;
-  if(!searchHistory.length){wrap.style.display='none';chips.innerHTML='';return;}
+  const drawer=document.getElementById('search-drawer');
+  if(!drawer.classList.contains('open')){wrap.style.display='none';return;}
   wrap.style.display='block';
-  chips.innerHTML=searchHistory.map((q,idx)=>`<div class="sh-chip" onclick="useSearchHist(${idx})"><span>🕒 ${q.replace(/</g,'&lt;')}</span><button class="sh-del" onclick="event.stopPropagation();delSearchHist(${idx})">✕</button></div>`).join('');
+  if(!searchHistory.length){
+    chips.innerHTML=`<div class="yt-empty-hint">${T('ytEmptyHint')}</div>`;
+    return;
+  }
+  chips.innerHTML=searchHistory.map((q,idx)=>`<div class="sh-row" onclick="useSearchHist(${idx})"><div class="sh-row-l"><span>🕒</span><span class="sh-row-txt">${q.replace(/</g,'&lt;')}</span></div><button class="sh-del" onclick="event.stopPropagation();delSearchHist(${idx})">✕</button></div>`).join('');
 }
 function saveSearchHistory(q){
   const clean=String(q||'').trim();
-  if(clean.length<2)return;
+  if(clean.length<1)return;
   searchHistory=[clean,...searchHistory.filter(x=>x.toLowerCase()!==clean.toLowerCase())].slice(0,25);
   try{localStorage.setItem('sh_'+userId,JSON.stringify(searchHistory));}catch(e){}
   renderSearchHistory();
@@ -7021,6 +7812,7 @@ function saveSearchHistory(q){
 function useSearchHist(idx){
   const q=searchHistory[idx]; if(!q)return;
   const inp=document.getElementById('search-inp'); inp.value=q;
+  updateSearchUIMode();
   feedLimit=10; renderFeed();
 }
 function delSearchHist(idx){
@@ -7036,18 +7828,17 @@ function clearSearchHistory(){
   renderSearchHistory();
   fetch('/api/search_history',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,action:'clear'})}).catch(()=>{});
 }
-let searchDeb=null, searchSaveDeb=null;
+let searchSaveDeb=null;
 function onSearchKeyUp(ev){
   if(ev&&ev.key==='Enter'){commitSearchAction();return;}
-  if(searchDeb)clearTimeout(searchDeb);
-  searchDeb=setTimeout(()=>{feedLimit=10;renderFeed();},180);
   if(searchSaveDeb)clearTimeout(searchSaveDeb);
   const v=document.getElementById('search-inp').value.trim();
-  if(v.length>=2)searchSaveDeb=setTimeout(()=>saveSearchHistory(v),1300);
+  if(v.length>=2)searchSaveDeb=setTimeout(()=>saveSearchHistory(v),1400);
 }
 function commitSearchAction(){
   const v=document.getElementById('search-inp').value.trim();
   if(v)saveSearchHistory(v);
+  updateSearchUIMode();
   feedLimit=10; renderFeed();
 }
 
@@ -7070,16 +7861,16 @@ function matchesType(f){
   if(activeType==='series')return f.type==='series';
   return true;
 }
-function topScore(f){return ((f.views||0)*3)+((f.likes||[]).length*5)+((f.ratings||[]).length*2);}
 
+/* === TOP MOVIES & SERIES STRICTLY BY VIEWS === */
 function renderTopSlider(){
   let base=allFiles.filter(f=>matchesType(f)&&!isAdult(f));
-  let tops=[...base].sort((a,b)=>topScore(b)-topScore(a)).slice(0,10);
+  let tops=[...base].sort((a,b)=>(b.views||0)-(a.views||0)).slice(0,10);
   const sec=document.getElementById('pinned-section');
   if(!tops.length){sec.style.display='none';return;}
   sec.style.display='block';
   document.getElementById('home-pinned-head').innerText=activeType==='movie'?T('topMov'):(activeType==='series'?T('topSer'):T('topAll'));
-  document.getElementById('pinned-list').innerHTML=tops.map((f,idx)=>`<div class="pin-card" onclick="openDetails('${f._id}')"><div class="pin-img-w"><img loading="${idx<3?'eager':'lazy'}" decoding="async" src="${f.thumb_url||'/poster/default'}"><div class="pin-tag">🔥 #${idx+1}</div>${brandBadgeHtml()}<div class="pin-views">⬇️ ${f.views||0}</div></div><div class="pin-t">${trPostText(f.title)}</div></div>`).join('');
+  document.getElementById('pinned-list').innerHTML=tops.map((f,idx)=>`<div class="pin-card" onclick="openDetails('${f._id}')"><div class="pin-img-w"><img loading="${idx<3?'eager':'lazy'}" decoding="async" src="${f.thumb_url||'/poster/default'}"><div class="pin-tag">🔥 #${idx+1}</div>${brandBadgeHtml()}<div class="pin-views">👁️ ${f.views||0}</div></div><div class="pin-t">${trPostText(f.title)}</div></div>`).join('');
 }
 
 function timeAgo(iso){
@@ -7119,33 +7910,46 @@ function buildPosterCardHtml(f, i, pfx, badgeHtml){
   const blurOv=adult?`<div class="blur-ov" id="blurov-${key}"><span>${T('tapView')}</span></div>`:'';
   const catLbl=trTagText(getFileCats(f).join(', '));
   const langLbl=f.language?(' • '+trTagText(f.language)):'';
-  return `<div class="feed-card" onclick="openDetails('${f._id}')"><div class="feed-img-w" ${tapAttr}><img id="pimg-${key}" class="${imgCls}" loading="${i<2?'eager':'lazy'}" decoding="async" src="${f.thumb_url||'/poster/default'}">${badgeHtml}${brandBadgeHtml()}${blurOv}</div><div class="feed-body"><div class="feed-title">${trPostText(f.title)}</div><div class="feed-meta"><span>${timeAgo(f.created_at)}</span><span>${catLbl}${langLbl}</span></div></div></div>`;
+  return `<div class="feed-card" onclick="openDetails('${f._id}')"><div class="feed-img-w" ${tapAttr}><img id="pimg-${key}" class="${imgCls}" loading="${i<2?'eager':'lazy'}" decoding="async" src="${f.thumb_url||'/poster/default'}">${badgeHtml}${brandBadgeHtml()}${blurOv}</div><div class="feed-body"><div class="feed-title">${trPostText(f.title)}</div><div class="feed-meta"><span>${timeAgo(f.created_at)} • 👁️ ${f.views||0}</span><span>${catLbl}${langLbl}</span></div></div></div>`;
 }
 
 function renderFeed(){
   const rawQ=(document.getElementById('search-inp').value||'').trim();
-  const list=allFiles.filter(f=>{
-    if(!matchesType(f))return false;
-    const fCats=getFileCats(f);
-    if(activeCat==='All'){
-      if(isAdult(f))return false;
-    } else {
-      if(!fCats.includes(activeCat))return false;
-    }
-    if(activeLang!=='All'){
-      const langs=getFileAvailLangs(f);
-      if((f.language||'')!==activeLang && !langs.includes(activeLang))return false;
-    }
-    if(rawQ&&!fileMatchesQuery(f,rawQ))return false;
-    return true;
-  });
+  let list=[];
+  if(rawQ){
+    list=allFiles.map(f=>({f,sc:fileMatchScore(f,rawQ)})).filter(x=>{
+      if(x.sc<=0)return false;
+      const f=x.f;
+      if(!matchesType(f))return false;
+      const fCats=getFileCats(f);
+      if(activeCat==='All'){if(isAdult(f))return false;}
+      else{if(!fCats.includes(activeCat))return false;}
+      if(activeLang!=='All'){
+        const langs=getFileAvailLangs(f);
+        if((f.language||'')!==activeLang && !langs.includes(activeLang))return false;
+      }
+      return true;
+    }).sort((a,b)=>b.sc-a.sc).map(x=>x.f);
+  } else {
+    list=allFiles.filter(f=>{
+      if(!matchesType(f))return false;
+      const fCats=getFileCats(f);
+      if(activeCat==='All'){if(isAdult(f))return false;}
+      else{if(!fCats.includes(activeCat))return false;}
+      if(activeLang!=='All'){
+        const langs=getFileAvailLangs(f);
+        if((f.language||'')!==activeLang && !langs.includes(activeLang))return false;
+      }
+      return true;
+    });
+  }
   lastFilteredLen=list.length;
   const shown=list.slice(0,feedLimit);
   let h='';
   shown.forEach((f,i)=>{
     const tl=f.type==='series'?T('badgeSer'):(f.is_premium?T('badgeVip'):T('badgeMov'));
     h+=buildPosterCardHtml(f,i,'feed',`<div class="b-new">${T('badgeNew')}</div><div class="b-type">${tl}</div>`);
-    if((i+1)%4===0&&promotions.length>0)h+=`<div class="car-wrap">`+promotions.map(p=>`<div class="p-slide" onclick="openTgLink('${p.link}')"><img loading="lazy" decoding="async" src="${p.image||'/poster/default'}"><div class="p-slide-b"><div style="font-size:14px;font-weight:700;margin-bottom:6px;">${trPostText(p.title)}</div><button class="watch-pill">${T('watchNow')}</button></div></div>`).join('')+`</div>`;
+    if(!rawQ&&(i+1)%4===0&&promotions.length>0)h+=`<div class="car-wrap">`+promotions.map(p=>`<div class="p-slide" onclick="openTgLink('${p.link}')"><img loading="lazy" decoding="async" src="${p.image||'/poster/default'}"><div class="p-slide-b"><div style="font-size:14px;font-weight:700;margin-bottom:6px;">${trPostText(p.title)}</div><button class="watch-pill">${T('watchNow')}</button></div></div>`).join('')+`</div>`;
   });
   if(list.length>feedLimit){
     h+=`<button class="btn-p" style="margin:6px 0 18px 0;" onclick="loadMoreFeed()">${T('loadMore')} (${list.length-feedLimit} ${T('remaining')})</button>`;
@@ -7284,6 +8088,7 @@ function openDetails(id){
   if(isAdult(curFile)){dp.classList.add('adult-blur');dbov.style.display='flex';}
   else{dp.classList.remove('adult-blur');dbov.style.display='none';}
   document.getElementById('det-title').innerText=trPostText(curFile.title);
+  document.getElementById('det-disclaimer').innerText=T('disclaimer');
   const cmtCnt=(curFile.comments&&curFile.comments.length)?curFile.comments.length:(curFile.comments_count||0);
   document.getElementById('det-likes').innerText=(curFile.likes||[]).length; document.getElementById('det-views').innerText=curFile.views||0;
   document.getElementById('det-cmts-cnt').innerText=cmtCnt; document.getElementById('cmt-cnt-h').innerText=cmtCnt;
@@ -7296,7 +8101,14 @@ function openDetails(id){
   document.getElementById('btn-like').innerText=(curFile.likes||[]).includes(userId)?('❤️ '+T('liked')):('🤍 '+T('like'));
   renderRating(); renderComments(); renderSelectors();
   if(!(userState.history||[]).includes(id)){if(!userState.history)userState.history=[];userState.history.push(id);}
-  fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'history',uid:userId,file_id:id})});
+  fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'history',uid:userId,file_id:id})})
+    .then(r=>r.json()).then(res=>{
+      if(res&&res.views!==null&&res.views!==undefined&&curFile&&curFile._id===id){
+        curFile.views=res.views;
+        document.getElementById('det-views').innerText=res.views;
+        renderTopSlider();
+      }
+    }).catch(()=>{});
   fetch('/api/file/'+encodeURIComponent(id)).then(r=>r.json()).then(det=>{
     if(det.status==='success'&&curFile&&curFile._id===id){
       curFile.likes=det.likes||[]; curFile.views=det.views||0; curFile.ratings=det.ratings||[]; curFile.comments=det.comments||[];
@@ -7387,6 +8199,7 @@ function getFileAvailLangs(f){
 }
 function selectFileLang(ln){curSelectedLang=ln;curSeasonIdx=0;renderSelectors();}
 
+/* === 2-COLUMN BUTTONS + SEASON BOX & EPISODE BOX === */
 function renderSelectors(){
   const area=document.getElementById('det-selector-area');
   const availLangs=getFileAvailLangs(curFile);
@@ -7424,15 +8237,20 @@ function renderSelectors(){
     if(!ssns.length){area.innerHTML=h+`<p style="color:#64748b;font-size:13px;text-align:center;">${T('noEpLang')}</p></div>`;return;}
     if(curSeasonIdx>=ssns.length)curSeasonIdx=0;
     const curS=ssns[curSeasonIdx], sOrig=(curS.orig_idx!==undefined)?curS.orig_idx:curSeasonIdx;
-    h+=`<div style="font-size:13.5px;font-weight:700;margin-bottom:8px;">${T('selSsn')} ${curSelectedLang?'('+trTagText(curSelectedLang)+')':''}</div><div style="display:flex;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:4px;">`;
+
+    h+=`<div class="season-box">`;
+    h+=`<div style="font-size:13.5px;font-weight:700;margin-bottom:8px;color:#1e1b4b;">${T('selSsn')} ${curSelectedLang?'('+trTagText(curSelectedLang)+')':''}</div>`;
+    h+=`<div class="season-grid">`;
     ssns.forEach((s,si)=>{
       const sLbl=pad2(s.season_no);
-      h+=`<button class="s-tab ${si===curSeasonIdx?'active':''}" onclick="curSeasonIdx=${si};renderSelectors()">Season ${sLbl}</button>`;
+      h+=`<button class="s-tab ${si===curSeasonIdx?'active':''}" onclick="curSeasonIdx=${si};renderSelectors()">📦 Season ${sLbl}</button>`;
     });
-    h+=`</div>`;
+    h+=`</div></div>`;
+
+    h+=`<div style="font-size:13.5px;font-weight:700;margin:8px 0 4px 2px;color:#1e1b4b;">${T('selEp')} (${curS._eps.length})</div>`;
     curS._eps.forEach((e,ei)=>{
       const eOrig=(e.orig_idx!==undefined)?e.orig_idx:ei, eLbl=pad2(e.ep_no);
-      h+=`<div class="ep-card"><div style="font-size:13px;font-weight:700;margin-bottom:6px;">🎬 Episode ${eLbl}</div><div class="q-grid">`;
+      h+=`<div class="ep-card"><div class="ep-hdr"><span>🎬 Episode ${eLbl}</span><span style="font-size:11px;color:#64748b;">S${pad2(curS.season_no)} • E${eLbl}</span></div><div class="q-grid">`;
       e._qs.forEach(q=>{h+=`<button class="q-btn" onclick="triggerDownload('sfile_${curFile._id}_${sOrig}_${eOrig}_${q._qidx}')">⬇️ Ep ${eLbl} ${q.name}</button>`;});
       h+=`</div></div>`;
     });
@@ -7456,7 +8274,18 @@ function isFileLocallyUnlocked(btnKey){
   try{return new Date(exp)>new Date();}catch(e){return false;}
 }
 
-let pendingUnlockData=null, curAdToken=null, activeAdIv=null, activeAdCleanupList=[], activeAdCancelCb=null;
+let pendingUnlockData=null, curAdToken=null, activeAdIv=null, activeAdCleanupList=[], activeAdCancelCb=null, lastShownAdLink=null;
+
+function pickNextAdLink(pool, fallback){
+  const list=(pool&&pool.length)?pool:(adConfig.ad_links||[]);
+  if(!list.length)return fallback||null;
+  if(list.length===1)return list[0];
+  const filtered=list.filter(u=>u!==lastShownAdLink);
+  const chosen=filtered[Math.floor(Math.random()*filtered.length)];
+  lastShownAdLink=chosen;
+  return chosen;
+}
+
 function closeInAppAdBrowser(){
   const box=document.getElementById('inapp-ad-ov'), fr=document.getElementById('inapp-ad-frame'), ld=document.getElementById('inapp-ad-loader'), u=document.getElementById('inapp-ad-url'), t=document.getElementById('inapp-ad-ttl');
   if(box)box.style.display='none';
@@ -7492,7 +8321,7 @@ function renderUnlockStepModal(){
   const {currentStep,totalSteps,waitT,adLinks,zList,coinPrice}=pendingUnlockData;
   document.getElementById('unlock-step-badge').innerText=`${T('step')} ${currentStep} / ${totalSteps}`;
   const randZone=zList.length?zList[Math.floor(Math.random()*zList.length)]:null;
-  const randLink=adLinks.length?adLinks[Math.floor(Math.random()*adLinks.length)]:null;
+  const randLink=pickNextAdLink(adLinks,null);
   pendingUnlockData.curZone=randZone; pendingUnlockData.curLink=randLink;
 
   let h=`<button class="unlock-opt" style="background:linear-gradient(90deg,#f59e0b,#d97706);" onclick="unlockWithCoin()"><span>🪙 ${coinPrice} ${T('coins')}</span><span>${userState.balance||0}</span></button>`;
@@ -7559,9 +8388,9 @@ async function unlockWithMonetag(zid){
 
 function unlockWithAdsterra(){
   if(!pendingUnlockData)return;
-  const link=pendingUnlockData.curLink, wt=pendingUnlockData.waitT||5;
+  const link=pickNextAdLink(pendingUnlockData.adLinks,pendingUnlockData.curLink), wt=pendingUnlockData.waitT||5;
   document.getElementById('unlock-modal').style.display='none';
-  runAdTimer(link,wt,async()=>{await completeUnlockStep('adsterra');},()=>{if(pendingUnlockData)renderUnlockStepModal();},{kind:'file',target:pendingUnlockData.sp});
+  runAdTimer(link,wt,async()=>{await completeUnlockStep('adsterra');},()=>{if(pendingUnlockData)renderUnlockStepModal();},{kind:'file',target:pendingUnlockData.sp,adLinks:pendingUnlockData.adLinks});
 }
 
 async function directStepWait(){
@@ -7587,8 +8416,9 @@ function openAdExternalBrowser(url, mode){
 function runAdTimer(link,sec,onDone,onCancel,adMeta){
   cleanupAdWatchers();
   activeAdCancelCb=onCancel||null;
+  if(link)lastShownAdLink=link;
   const brMode=adConfig.ad_browser||'inapp';
-  const useInApp=(brMode==='inapp');
+  let useInApp=(brMode==='inapp');
   const ov=document.getElementById('ad-modal'), tm=document.getElementById('ad-timer'), st=document.getElementById('ad-status-msg'), retryBtn=document.getElementById('ad-retry-btn'), btn=document.getElementById('ad-action-btn'),
         inappOv=document.getElementById('inapp-ad-ov'), inappBack=document.getElementById('inapp-ad-back'), inappBadge=document.getElementById('inapp-ad-badge'), inappLoader=document.getElementById('inapp-ad-loader'), inappFrame=document.getElementById('inapp-ad-frame'),
         inappTtl=document.getElementById('inapp-ad-ttl'), inappUrl=document.getElementById('inapp-ad-url');
@@ -7618,43 +8448,53 @@ function runAdTimer(link,sec,onDone,onCancel,adMeta){
     const rem=Math.max(1,Math.ceil(sec-((Date.now()-startTs)/1000)));
     tm.style.color='#f59e0b'; tm.innerText=rem+'s ⏸️'; st.style.color='#dc2626'; st.innerText=msg||T('adCancel');
     btn.style.display='none'; retryBtn.style.display='block';
-    retryBtn.onclick=()=>{runAdTimer(link,sec,onDone,onCancel,adMeta);};
+    retryBtn.onclick=()=>{
+      const nextUrl=link?pickNextAdLink(adMeta?.adLinks,link):null;
+      runAdTimer(nextUrl,sec,onDone,onCancel,adMeta);
+    };
   }
   function handleEarlyBack(){
     if(paused||completed)return;
     const el=(Date.now()-startTs)/1000;
-    if(el<sec-0.5){if(adConfig.strict_ad)pauseEarly();else closeInAppAdBrowser();}
-    else finishTimer();
+    if(el<sec-0.4){
+      if(adConfig.strict_ad)pauseEarly();
+      else closeInAppAdBrowser();
+    } else finishTimer();
   }
   function checkReturnNow(){
     if(!leftPage||paused||completed||document.hidden)return;
     if(tg && tg.isActive===false)return;
-    if((Date.now()-leftAt)<120)return;
+    if((Date.now()-leftAt)<90)return;
     const el=(Date.now()-startTs)/1000;
-    if(el<sec-0.5)pauseEarly(); else finishTimer();
+    if(el<sec-0.4)pauseEarly(); else finishTimer();
+  }
+
+  function launchInAppOverlay(u){
+    try{if(inappTtl)inappTtl.innerText='🔒 '+(new URL(u).hostname);}catch(e){if(inappTtl)inappTtl.innerText=T('adBrowser');}
+    if(inappUrl)inappUrl.innerText=u;
+    inappBadge.innerText='⏳ '+sec+'s';
+    inappBadge.style.background='linear-gradient(90deg,#f59e0b,#ef4444)';
+    inappLoader.style.display='flex';
+    inappFrame.onload=()=>{inappLoader.style.display='none';};
+    const ldTimer=setTimeout(()=>{inappLoader.style.display='none';},2000);
+    inappFrame.src=u; inappOv.style.display='flex'; inappBack.onclick=handleEarlyBack;
+    activeAdCleanupList.push(()=>{clearTimeout(ldTimer);inappBack.onclick=null;});
+    if(tg?.BackButton){
+      try{tg.BackButton.show();tg.BackButton.onClick(handleEarlyBack);activeAdCleanupList.push(()=>{try{tg.BackButton.offClick(handleEarlyBack);tg.BackButton.hide();}catch(e){}});}catch(e){}
+    } else {
+      try{history.pushState({inappAd:1},'');const onPop=()=>{handleEarlyBack();};window.addEventListener('popstate',onPop);activeAdCleanupList.push(()=>window.removeEventListener('popstate',onPop));}catch(e){}
+    }
   }
 
   if(link){
     if(useInApp){
-      try{if(inappTtl)inappTtl.innerText='🔒 '+(new URL(link).hostname);}catch(e){if(inappTtl)inappTtl.innerText=T('adBrowser');}
-      if(inappUrl)inappUrl.innerText=link;
-      inappBadge.innerText='⏳ '+sec+'s';
-      inappBadge.style.background='linear-gradient(90deg,#f59e0b,#ef4444)';
-      inappLoader.style.display='flex';
-      inappFrame.onload=()=>{inappLoader.style.display='none';};
-      const ldTimer=setTimeout(()=>{inappLoader.style.display='none';},2000);
-      inappFrame.src=link; inappOv.style.display='flex'; inappBack.onclick=handleEarlyBack;
-      activeAdCleanupList.push(()=>{clearTimeout(ldTimer);inappBack.onclick=null;});
-      if(tg?.BackButton){
-        try{tg.BackButton.show();tg.BackButton.onClick(handleEarlyBack);activeAdCleanupList.push(()=>{try{tg.BackButton.offClick(handleEarlyBack);tg.BackButton.hide();}catch(e){}});}catch(e){}
-      } else {
-        try{history.pushState({inappAd:1},'');const onPop=()=>{handleEarlyBack();};window.addEventListener('popstate',onPop);activeAdCleanupList.push(()=>window.removeEventListener('popstate',onPop));}catch(e){}
-      }
+      launchInAppOverlay(link);
     } else {
       const opened=openAdExternalBrowser(link,brMode);
-      if(!opened && adConfig.strict_ad){
-        pauseEarly('⚠️ পপ-আপ ব্লক হয়েছে! নিচের বাটনে ক্লিক করে আবার অ্যাড খুলুন।');
-        return;
+      if(!opened){
+        // If Telegram In-App Browser is disabled / popup blocked, keep ad inside our WebApp overlay!
+        useInApp=true;
+        launchInAppOverlay(link);
       }
     }
   }
@@ -7675,12 +8515,27 @@ function runAdTimer(link,sec,onDone,onCancel,adMeta){
       window.addEventListener('blur',onBlur);
       window.addEventListener('focus',onFocus);
       activeAdCleanupList.push(()=>window.removeEventListener('blur',onBlur),()=>window.removeEventListener('focus',onFocus));
+
+      // Heartbeat gap detector for Telegram official mini web sheet where blur may be delayed
+      let lastRaf=performance.now(), rafId=0;
+      const rafLoop=(now)=>{
+        if(paused||completed)return;
+        if((now-lastRaf)>550){
+          if(!leftPage){leftPage=true;leftAt=Date.now()-150;}
+          checkReturnNow();
+          if(paused||completed)return;
+        }
+        lastRaf=now;
+        rafId=requestAnimationFrame(rafLoop);
+      };
+      rafId=requestAnimationFrame(rafLoop);
+      activeAdCleanupList.push(()=>cancelAnimationFrame(rafId));
     }
   }
   activeAdIv=setInterval(()=>{
     if(paused||completed)return;
     if(adConfig.strict_ad && link){
-      const away=document.hidden || (tg && tg.isActive===false);
+      const away=document.hidden || (tg && tg.isActive===false) || (!useInApp && !document.hasFocus());
       if(away){if(!leftPage){leftPage=true;leftAt=Date.now();}}
       else if(leftPage){checkReturnNow();if(paused||completed)return;}
     }
@@ -7689,6 +8544,103 @@ function runAdTimer(link,sec,onDone,onCancel,adMeta){
     if(el>=sec)finishTimer();
   },200);
 }
+
+/* === PROFILE TIMER COIN (CLOCK + POPUNDER + MULTI BANNER ADS + /setstop) === */
+let popCfg=null, popToken=null, popTimerIv=null, popTotalSec=120, popRemSec=120, popStopSec=30, popSincePause=0, popPaused=false;
+
+function formatMMSS(sec){
+  const s=Math.max(0,Math.floor(sec)), m=Math.floor(s/60), r=s%60;
+  return String(m).padStart(2,'0')+':'+String(r).padStart(2,'0');
+}
+function triggerPopunderClick(){
+  if(!popCfg||!popCfg.ads)return;
+  const urls=popCfg.ads.filter(a=>a.kind==='url'&&a.code);
+  if(urls.length){
+    const pick=urls[Math.floor(Math.random()*urls.length)].code;
+    try{window.open(pick,'_blank');}catch(e){openTgLink(pick);}
+  }
+  const box=document.getElementById('pop-banners-area');
+  if(box){
+    box.innerHTML=`<iframe src="/pop_frame?mode=all&_t=${Date.now()}" style="width:100%;height:210px;border:none;border-radius:10px;background:#0f172a;"></iframe>`;
+  }
+}
+function updatePopClockUI(){
+  const clk=document.getElementById('pop-clk-num'), pr=document.getElementById('pop-prog-f'), st=document.getElementById('pop-status-txt');
+  const rb=document.getElementById('pop-resume-btn'), cb=document.getElementById('pop-claim-btn');
+  if(clk)clk.innerText=formatMMSS(popRemSec);
+  const pct=popTotalSec>0?Math.min(100,Math.round(((popTotalSec-popRemSec)/popTotalSec)*100)):100;
+  if(pr)pr.style.width=pct+'%';
+  if(popRemSec<=0){
+    if(st){st.style.color='#059669';st.innerText=T('popDone');}
+    if(rb)rb.style.display='none';
+    if(cb)cb.style.display='block';
+  } else if(popPaused){
+    if(st){st.style.color='#dc2626';st.innerText=T('popPaused');}
+    if(rb)rb.style.display='block';
+    if(cb)cb.style.display='none';
+  } else {
+    if(st){st.style.color='#475569';st.innerText=T('popRunning');}
+    if(rb)rb.style.display='none';
+    if(cb)cb.style.display='none';
+  }
+}
+async function openPopTimerModal(){
+  if(popTimerIv){clearInterval(popTimerIv);popTimerIv=null;}
+  document.getElementById('pop-m-title').innerText=T('popCardT');
+  document.getElementById('pop-resume-btn').innerText=T('popResume');
+  document.getElementById('pop-claim-btn').innerText=T('popClaim');
+  document.getElementById('pop-timer-modal').style.display='flex';
+  const r=await fetch('/api/pop_ads/'+userId+'?_t='+Date.now());
+  popCfg=await r.json();
+  popTotalSec=popCfg.total_sec||120;
+  popRemSec=popTotalSec;
+  popStopSec=popCfg.stop_sec||0;
+  popSincePause=0;
+  popPaused=false;
+  document.getElementById('pop-m-sub').innerText=`🪙 +${popCfg.pop_coin} ${T('coins')} • ⏱ ${formatMMSS(popTotalSec)}`+(popStopSec>0?` • ⏸ ${popStopSec}s`:'');
+
+  const sr=await fetch('/api/pop_start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId})});
+  const sd=await sr.json();
+  popToken=sd.token||null;
+
+  triggerPopunderClick();
+  updatePopClockUI();
+
+  popTimerIv=setInterval(()=>{
+    if(popPaused||popRemSec<=0)return;
+    popRemSec=Math.max(0,popRemSec-1);
+    popSincePause++;
+    if(popRemSec>0 && popStopSec>0 && popSincePause>=popStopSec){
+      popPaused=true;
+      popSincePause=0;
+    }
+    updatePopClockUI();
+    if(popRemSec<=0){clearInterval(popTimerIv);popTimerIv=null;}
+  },1000);
+}
+function resumePopTimer(){
+  if(popRemSec<=0)return;
+  triggerPopunderClick();
+  popPaused=false;
+  popSincePause=0;
+  updatePopClockUI();
+}
+function closePopTimerModal(){
+  if(popTimerIv){clearInterval(popTimerIv);popTimerIv=null;}
+  document.getElementById('pop-timer-modal').style.display='none';
+  const box=document.getElementById('pop-banners-area');
+  if(box)box.innerHTML='';
+}
+async function claimPopCoins(){
+  const r=await fetch('/api/pop_claim',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,token:popToken})});
+  const d=await r.json();
+  alert(d.msg);
+  if(d.status==='success'){
+    closePopTimerModal();
+    loadUser();
+  }
+}
+
 function likeCurrent(){if(!curFile.likes)curFile.likes=[];if(!curFile.likes.includes(userId)){curFile.likes.push(userId);document.getElementById('det-likes').innerText=curFile.likes.length;document.getElementById('btn-like').innerText='❤️ '+T('liked');fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'like',uid:userId,file_id:curFile._id})});}}
 async function saveCurrent(){
   const fid=curFile._id;
@@ -7749,7 +8701,8 @@ function switchTab(id,el,tp){
   document.getElementById('page-'+id).classList.add('active');
   document.querySelectorAll('.nav-i').forEach(n=>n.classList.remove('active'));
   if(el)el.classList.add('active');
-  if(id==='home'){activeType=tp||'all';feedLimit=10;renderTopSlider();renderFeed();window.scrollTo({top:0,behavior:'smooth'});}
+  if(id!=='home'){document.body.classList.remove('yt-search-idle');}
+  if(id==='home'){activeType=tp||'all';feedLimit=10;updateSearchUIMode();renderTopSlider();renderFeed();window.scrollTo({top:0,behavior:'smooth'});}
   if(id==='favorite')renderFavs();
   if(id==='profile'){loadUser();loadEarn();}
   if(id==='tools')renderTools();
@@ -7885,7 +8838,7 @@ function renderTaskStepModal(){
   } else {
     document.getElementById('task-modal-desc').innerText=T('adMsg');
     const rz=zoneList.length?zoneList[Math.floor(Math.random()*zoneList.length)]:null;
-    const rl=linkList.length?linkList[Math.floor(Math.random()*linkList.length)]:null;
+    const rl=pickNextAdLink(linkList,null);
     if(rz)h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#6c5ce7,#4f46e5);" onclick="runTaskMonetag('${rz}')"><span>📺 Monetag Ad</span><span>${T('step')} ${currentStep}/${totalSteps} ⚡</span></button>`;
     if(rl)h+=`<button class="unlock-opt" style="background:linear-gradient(90deg,#ff512f,#dd2476);" onclick="runTaskLink('${encodeURIComponent(rl)}')"><span>🔗 Direct Link</span><span>${waitT}s ⏳</span></button>`;
   }
@@ -7920,8 +8873,9 @@ async function runTaskMonetag(zid){
 
 function runTaskLink(encLink){
   const link=decodeURIComponent(encLink||''), wt=(pendingTaskData&&pendingTaskData.waitT)||10;
+  const pool=(pendingTaskData&&pendingTaskData.linkList&&pendingTaskData.linkList.length)?pendingTaskData.linkList:[link];
   document.getElementById('task-ad-modal').style.display='none';
-  runAdTimer(link,wt,async()=>{await completeTaskStep();},()=>{if(pendingTaskData)renderTaskStepModal();},{kind:'earn',target:pendingTaskData?pendingTaskData.claimType:'earn'});
+  runAdTimer(link,wt,async()=>{await completeTaskStep();},()=>{if(pendingTaskData)renderTaskStepModal();},{kind:'earn',target:pendingTaskData?pendingTaskData.claimType:'earn',adLinks:pool});
 }
 
 async function doEarn(tp){
@@ -7936,11 +8890,11 @@ function doCustomEarnIdx(idx){
   if(!earnState||!earnState.custom_tasks)return;
   const t=earnState.custom_tasks[idx]; if(!t)return;
   const steps=t.steps>0?t.steps:(earnState.task_step||1), isZ=(t.task_type==='zone'||!!t.zone_id);
-  pendingTaskData={claimType:'custom_'+t._id,title:'💎 '+t.title,mode:isZ?'zone':'link',totalSteps:Math.max(1,steps),currentStep:1,fixedZone:t.zone_id||'',fixedLink:t.link||'',zoneList:[],linkList:[],waitT:earnState.wait_time||adConfig.task_wait_sec||10};
+  pendingTaskData={claimType:'custom_'+t._id,title:'💎 '+t.title,mode:isZ?'zone':'link',totalSteps:Math.max(1,steps),currentStep:1,fixedZone:t.zone_id||'',fixedLink:t.link||'',zoneList:[],linkList:t.link?[t.link]:[],waitT:earnState.wait_time||adConfig.task_wait_sec||10};
   renderTaskStepModal();
 }
 
-function doCustomEarn(id,lk){runAdTimer(lk,10,()=>claimEarn('custom_'+id,curAdToken),null,{kind:'earn',target:'custom_'+id});}
+function doCustomEarn(id,lk){runAdTimer(lk,10,()=>claimEarn('custom_'+id,curAdToken),null,{kind:'earn',target:'custom_'+id,adLinks:[lk]});}
 async function claimEarn(tp,adTok){
   const d=await(await fetch('/api/claim_earn',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,type:tp,ad_token:adTok})})).json();
   alert(d.msg); loadUser(); loadEarn(); return d.status==='success';
@@ -8293,6 +9247,13 @@ async def main_bot():
             BotCommand("search", "মুভি বা সিরিজ সার্চ করুন"),
             BotCommand("tutorial", "টিউটোরিয়াল ভিডিও দেখুন"),
             BotCommand("cmd", "সকল কমান্ড ও উদাহরণ (Admin)"),
+            BotCommand("log", "স্ট্রিমিং লগ চ্যানেল সেট (Admin)"),
+            BotCommand("dellog", "লগ চ্যানেল রিমুভ (Admin)"),
+            BotCommand("popander", "পপান্ডার/ব্যানার অ্যাড কোড এড (Admin)"),
+            BotCommand("delpopander", "পপান্ডার অ্যাড ডিলিট (Admin)"),
+            BotCommand("poptime", "টাইমার কয়েন সময় মিনিটে সেট (Admin)"),
+            BotCommand("popcoine", "টাইমার কয়েন পরিমাণ সেট (Admin)"),
+            BotCommand("setstop", "টাইমার কত সেকেন্ডে দাঁড়াবে (Admin)"),
             BotCommand("stats", "বট স্ট্যাটিস্টিকস (Admin)"),
             BotCommand("uptime", "৩০ সেকেন্ডের আপটাইম রোবট (Admin)"),
             BotCommand("movies", "নতুন মুভি এড (Admin)"),
