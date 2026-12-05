@@ -8641,16 +8641,42 @@ function formatMMSS(sec){
   const s=Math.max(0,Math.floor(sec)), m=Math.floor(s/60), r=s%60;
   return String(m).padStart(2,'0')+':'+String(r).padStart(2,'0');
 }
+window.addEventListener('message',function(ev){
+  if(ev&&ev.data&&ev.data.popOpenUrl){openTgLink(ev.data.popOpenUrl);}
+});
+function execPopScriptsInPage(ads){
+  const host=document.getElementById('pop-injected-scripts');
+  if(!host||!ads)return;
+  host.innerHTML='';
+  ads.forEach(a=>{
+    if(a.kind==='url'||!a.code)return;
+    const tmp=document.createElement('div');
+    tmp.innerHTML=a.code;
+    tmp.querySelectorAll('script').forEach(oldS=>{
+      const txt=(oldS.textContent||'').trim();
+      if(txt && txt.includes('document.write'))return;
+      const ns=document.createElement('script');
+      for(const attr of oldS.attributes){ns.setAttribute(attr.name,attr.value);}
+      if(oldS.src){
+        ns.src=oldS.src+(oldS.src.includes('?')?'&':'?')+'_pt='+Date.now();
+      } else if(txt){
+        ns.textContent=txt;
+      }
+      host.appendChild(ns);
+    });
+  });
+}
 function triggerPopunderClick(){
   if(!popCfg||!popCfg.ads)return;
+  execPopScriptsInPage(popCfg.ads);
   const urls=popCfg.ads.filter(a=>a.kind==='url'&&a.code);
   if(urls.length){
     const pick=urls[Math.floor(Math.random()*urls.length)].code;
-    try{window.open(pick,'_blank');}catch(e){openTgLink(pick);}
+    openTgLink(pick);
   }
   const box=document.getElementById('pop-banners-area');
   if(box){
-    box.innerHTML=`<iframe src="/pop_frame?mode=all&_t=${Date.now()}" style="width:100%;height:210px;border:none;border-radius:10px;background:#0f172a;"></iframe>`;
+    box.innerHTML=`<iframe src="/pop_frame?mode=all&_t=${Date.now()}" allow="autoplay; fullscreen; popups"></iframe>`;
   }
 }
 function updatePopClockUI(){
