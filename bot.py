@@ -8705,12 +8705,20 @@ function updatePopClockUI(){
 }
 async function openPopTimerModal(){
   if(popTimerIv){clearInterval(popTimerIv);popTimerIv=null;}
+  popScriptsInjected=false;
+  popFrameLoaded=false;
   document.getElementById('pop-m-title').innerText=T('popCardT');
   document.getElementById('pop-resume-btn').innerText=T('popResume');
   document.getElementById('pop-claim-btn').innerText=T('popClaim');
   document.getElementById('pop-timer-modal').style.display='flex';
+
+  const hadPre=!!popCfg;
+  if(hadPre)triggerPopunderClick(true);
+
   const r=await fetch('/api/pop_ads/'+userId+'?_t='+Date.now());
   popCfg=await r.json();
+  if(!hadPre)triggerPopunderClick(false);
+
   popTotalSec=popCfg.total_sec||120;
   popRemSec=popTotalSec;
   popStopSec=popCfg.stop_sec||0;
@@ -8722,7 +8730,6 @@ async function openPopTimerModal(){
   const sd=await sr.json();
   popToken=sd.token||null;
 
-  triggerPopunderClick();
   updatePopClockUI();
 
   popTimerIv=setInterval(()=>{
@@ -8739,19 +8746,22 @@ async function openPopTimerModal(){
 }
 function resumePopTimer(){
   if(popRemSec<=0)return;
-  triggerPopunderClick();
+  triggerPopunderClick(true);
   popPaused=false;
   popSincePause=0;
   updatePopClockUI();
 }
 function closePopTimerModal(){
   if(popTimerIv){clearInterval(popTimerIv);popTimerIv=null;}
+  popScriptsInjected=false;
+  popFrameLoaded=false;
   document.getElementById('pop-timer-modal').style.display='none';
   const box=document.getElementById('pop-banners-area');
   if(box)box.innerHTML='';
   const inj=document.getElementById('pop-injected-scripts');
   if(inj)inj.innerHTML='';
 }
+setTimeout(()=>{fetch('/api/pop_ads/'+userId+'?_t='+Date.now()).then(r=>r.json()).then(d=>{if(!popCfg)popCfg=d;}).catch(()=>{});},1200);
 async function claimPopCoins(){
   const r=await fetch('/api/pop_claim',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId,token:popToken})});
   const d=await r.json();
