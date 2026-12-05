@@ -5929,21 +5929,16 @@ def api_pop_ads(uid):
 @web.route('/pop_frame')
 def serve_pop_frame():
     items = list(sync_db["pop_ads"].find().sort("_id", -1))
-    mode = request.args.get("mode", "all")
     blocks = []
     for idx, it in enumerate(items, 1):
         c = str(it.get("code", "")).strip()
         k = it.get("kind", "html")
         if k == "url":
-            if mode in ("all", "banner"):
-                js_u = json.dumps(c)
-                blocks.append(f'<div class="b-card" onclick="openExtAd({js_u})">🔥 Sponsored Ad #{idx} — Tap to View Full Ad ↗️</div>')
-        else:
-            if mode == "pop" and k == "popscript":
-                blocks.append(c)
-            elif mode == "all":
-                blocks.append(f'<div class="b-wrap">{c}</div>')
-    body_html = "\n".join(blocks) if blocks else "<div style='color:#94a3b8;text-align:center;padding:40px 16px;font-family:sans-serif;'>⚠️ এখনো কোনো Popunder বা Banner কোড এড করা হয়নি (/popander দিয়ে এড করুন)</div>"
+            js_u = json.dumps(c)
+            blocks.append(f'<div class="b-card" onclick="openExtAd({js_u})">🔥 Sponsored Ad #{idx} — Tap to View Full Ad ↗️</div>')
+        elif k == "html":
+            blocks.append(f'<div class="b-wrap">{c}</div>')
+    body_html = "\n".join(blocks) if blocks else ""
     page = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <style>
@@ -5956,7 +5951,6 @@ html,body{{margin:0;padding:8px;min-height:100vh;width:100%;background:#090d16;c
 <script>
 function openExtAd(u){{
   try{{window.parent.postMessage({{popOpenUrl:u}},'*');}}catch(e){{}}
-  try{{window.open(u,'_blank');}}catch(e){{}}
 }}
 </script></head><body>{body_html}</body></html>"""
     return Response(page, mimetype="text/html", headers={"Cache-Control": "no-store"})
