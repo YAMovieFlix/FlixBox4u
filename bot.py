@@ -2532,7 +2532,7 @@ async def _save_pop_ad_code(m, raw_code):
     is_url = bool(re.match(r"^https?://\S+$", code, re.IGNORECASE))
     low = code.lower()
     is_script = ("<script" in low)
-    is_inline_banner = ("atoptions" in low or "document.write" in low or any(x in low for x in ("<iframe", "<img", "<ins", "<a ")))
+    is_inline_banner = ("atoptions" in low or "document.write" in low or any(x in low for x in ("<iframe", "<img", "<ins", "<a ", "<div")))
     kind = "url" if is_url else ("popscript" if is_script and not is_inline_banner else "html")
     await pop_ads_col.insert_one({
         "code": code,
