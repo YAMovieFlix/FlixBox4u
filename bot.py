@@ -7115,8 +7115,10 @@ body.yt-search-idle #cat-pills,body.yt-search-idle #lang-pills,body.yt-search-id
     <button id="pop-resume-btn" class="btn-p" style="display:none;background:linear-gradient(90deg,#ff512f,#dd2476);padding:10px;margin-bottom:4px;" onclick="resumePopTimer()">▶️ Click Ad &amp; Resume Timer</button>
     <button id="pop-claim-btn" class="btn-p" style="display:none;background:linear-gradient(90deg,#10b981,#059669);padding:10px;margin-bottom:4px;" onclick="claimPopCoins()">🎉 Claim Timer Coins</button>
   </div>
-  <div id="pop-injected-scripts" style="display:none;"></div>
-  <div class="pop-banners-box" id="pop-banners-area"></div>
+  <div class="pop-banners-box" id="pop-banners-wrap">
+    <div id="pop-injected-scripts" style="width:100%;"></div>
+    <div id="pop-banners-area" style="flex:1;width:100%;display:flex;flex-direction:column;"></div>
+  </div>
 </div>
 
 <div id="inapp-ad-ov" class="inapp-ad-ov">
