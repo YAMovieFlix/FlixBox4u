@@ -2527,11 +2527,13 @@ async def cmd_dellog(c, m):
 async def _save_pop_ad_code(m, raw_code):
     code = (raw_code or "").strip()
     if not code:
-        return await m.reply("❌ খালি কোড সেভ করা যাবে না! কোনো `<script>...</script>`, ব্যানার HTML, অথবা URL (`https://...`) পাঠান।")
+        return await m.reply("❌ খালি কোড সেভ করা যাবে না! কোনো `<script>...</script>`, ব্যানার HTML, অথবা `http://` / `https://` লিংক পাঠান।")
     await get_db()
     is_url = bool(re.match(r"^https?://\S+$", code, re.IGNORECASE))
-    is_script = ("<script" in code.lower())
-    kind = "url" if is_url else ("popscript" if is_script and not any(x in code.lower() for x in ("<iframe", "<img", "<ins", "<a ")) else "html")
+    low = code.lower()
+    is_script = ("<script" in low)
+    is_inline_banner = ("atoptions" in low or "document.write" in low or any(x in low for x in ("<iframe", "<img", "<ins", "<a ")))
+    kind = "url" if is_url else ("popscript" if is_script and not is_inline_banner else "html")
     await pop_ads_col.insert_one({
         "code": code,
         "kind": kind,
@@ -2542,7 +2544,7 @@ async def _save_pop_ad_code(m, raw_code):
     await m.reply(
         f"✅ **Popunder / Banner Ad কোড সেভ হয়েছে!** (মোট: `{cnt}` টি)\n"
         f"🔰 ধরন: `{kind.upper()}`\n\n"
-        f"➕ আরও অ্যাড কোড যোগ করতে `/popander` দিন | 🗑 ডিলিট করতে `/delpopander`"
+        f"➕ আরও কোড পাঠাতে পারেন অথবা শেষ হলে `/cancel` দিন | 🗑 ডিলিট: `/delpopander`"
     )
 
 @app.on_message(filters.command(["popander", "popunder"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
@@ -2556,13 +2558,13 @@ async def cmd_popander(c, m):
     await get_db(); cnt = await pop_ads_col.count_documents({})
     await m.reply(
         f"⏰ **Popunder / Banner Ad Code এড করুন** (বর্তমানে সেভ আছে: `{cnt}` টি):\n\n"
-        f"এখন আপনার **Popunder বা Banner Ad কোড** (`<script>...</script>`, `<iframe ...>`, HTML কোড, অথবা Direct Popunder URL `https://...`) মেসেজ করে পাঠান:\n"
-        f"_(আনলিমিটেড কোড একের পর এক অ্যাড করতে পারবেন! বাতিল করতে `/cancel`)_"
+        f"এখন আপনার **Popunder বা Banner Ad কোড** (`<script>...</script>`, `<iframe ...>`, HTML কোড, অথবা `http://` / `https://` লিংক) মেসেজ করে পাঠান:\n"
+        f"_(আনলিমিটেড কোড একের পর এক অ্যাড করতে পারবেন! শেষ হলে `/cancel` দিন)_",
+        parse_mode=enums.ParseMode.MARKDOWN
     )
 
 @app.on_message(filters.text & filters.user(ADMIN_ID) & filters.private & is_in_step("pop_code_wait") & ~filters.regex(r"^/") & unique_msg)
 async def handle_pop_code_wait(c, m):
-    admin_steps.pop(m.from_user.id, None)
     await _save_pop_ad_code(m, m.text)
 
 @app.on_message(filters.command(["delpopander", "delpopunder"], case_sensitive=False) & filters.user(ADMIN_ID) & unique_msg)
