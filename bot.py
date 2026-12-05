@@ -8698,22 +8698,24 @@ function runAdTimer(link,sec,onDone,onCancel,adMeta){
 }
 
 /* === PROFILE TIMER COIN (CLOCK + POPUNDER + MULTI BANNER ADS + /setstop) === */
-let popCfg=null, popToken=null, popTimerIv=null, popTotalSec=120, popRemSec=120, popStopSec=30, popSincePause=0, popPaused=false;
+let popCfg=null, popToken=null, popTimerIv=null, popTotalSec=120, popRemSec=120, popStopSec=30, popSincePause=0, popPaused=false, lastPopDirectUrl=null;
 
 function formatMMSS(sec){
   const s=Math.max(0,Math.floor(sec)), m=Math.floor(s/60), r=s%60;
   return String(m).padStart(2,'0')+':'+String(r).padStart(2,'0');
 }
 window.addEventListener('message',function(ev){
-  if(ev&&ev.data&&ev.data.popOpenUrl){openTgLink(ev.data.popOpenUrl);}
+  if(!ev||!ev.data)return;
+  if(ev.data.popOpenUrl){openTgLink(ev.data.popOpenUrl);}
+  if(ev.data.popAction==='resume'){resumePopTimer(ev.data.url||'', !!ev.data.alreadyOpened);}
 });
-let popScriptsInjected=false, popFrameLoaded=false;
 
-function execPopScriptsInPage(ads){
+function execPopScriptsInPage(ads, forceReload){
   const host=document.getElementById('pop-injected-scripts');
-  if(!host||!ads||popScriptsInjected)return;
-  popScriptsInjected=true;
+  if(!host||!ads)return;
+  if(!forceReload && host.childElementCount>0)return;
   host.innerHTML='';
+  const stamp=Date.now();
   ads.forEach(a=>{
     if(a.kind!=='popscript'||!a.code)return;
     const tmp=document.createElement('div');
@@ -8722,67 +8724,99 @@ function execPopScriptsInPage(ads){
       const txt=(oldS.textContent||'').trim();
       if(txt && (txt.includes('document.write') || txt.includes('atOptions')))return;
       const ns=document.createElement('script');
-      for(const attr of oldS.attributes){ns.setAttribute(attr.name,attr.value);}
+      for(const attr of oldS.attributes){
+        if(attr.name==='src'){
+          const sep=attr.value.includes('?')?'&':'?';
+          ns.setAttribute('src', attr.value + sep + '_r=' + stamp);
+        } else {
+          ns.setAttribute(attr.name, attr.value);
+        }
+      }
       if(txt)ns.textContent=txt;
       host.appendChild(ns);
     });
   });
 }
-function triggerPopunderClick(isUserGesture){
+
+function reloadPopFrame(isPaused){
+  const box=document.getElementById('pop-banners-area');
+  if(!box)return;
+  const u=`/pop_frame?paused=${isPaused?'1':'0'}&lbl=${encodeURIComponent(T('popResume'))}&pmsg=${encodeURIComponent(T('popPaused'))}&_t=${Date.now()}`;
+  box.innerHTML=`<iframe id="pop-banners-iframe" src="${u}" style="flex:1;width:100%;min-height:460px;border:none;display:block;background:#090d16;" allow="autoplay; fullscreen; popups"></iframe>`;
+}
+
+function syncFramePauseState(){
+  const fr=document.getElementById('pop-banners-iframe');
+  if(!fr||!fr.contentWindow)return;
+  try{
+    fr.contentWindow.postMessage({
+      popState: popRemSec<=0 ? 'done' : (popPaused ? 'paused' : 'running'),
+      lbl: T('popResume'),
+      pmsg: T('popPaused')
+    }, '*');
+  }catch(e){}
+}
+
+function pickPopDirectUrl(preferred){
+  if(preferred)return preferred;
+  const popUrls=(popCfg?.ads||[]).filter(a=>a.kind==='url'&&a.code).map(a=>a.code);
+  const pool=popUrls.length?popUrls:((popCfg?.fallback_links&&popCfg.fallback_links.length)?popCfg.fallback_links:(adConfig.ad_links||[]));
+  if(!pool.length)return '';
+  if(pool.length===1)return pool[0];
+  const filtered=pool.filter(u=>u!==lastPopDirectUrl);
+  const chosen=filtered[Math.floor(Math.random()*filtered.length)];
+  lastPopDirectUrl=chosen;
+  return chosen;
+}
+
+function triggerPopunderClick(isUserGesture, preferredUrl, alreadyOpened){
   if(!popCfg||!popCfg.ads)return;
-  execPopScriptsInPage(popCfg.ads);
-  const urls=popCfg.ads.filter(a=>a.kind==='url'&&a.code);
-  if(urls.length && isUserGesture){
-    const pick=urls[Math.floor(Math.random()*urls.length)].code;
-    const opened=openAdExternalBrowser(pick, adConfig.ad_browser||'default');
-    if(!opened){
-      const host=document.getElementById('pop-injected-scripts');
-      if(host)host.insertAdjacentHTML('beforeend',`<div style="padding:8px;"><iframe src="${pick}" style="width:100%;height:260px;border:1px solid #334155;border-radius:12px;background:#fff;" allow="autoplay; fullscreen; popups"></iframe></div>`);
-    }
-  }
-  if(!popFrameLoaded){
-    popFrameLoaded=true;
-    const box=document.getElementById('pop-banners-area');
-    if(box){
-      box.innerHTML=`<iframe src="/pop_frame?_t=${Date.now()}" style="flex:1;width:100%;min-height:420px;border:none;display:block;background:#090d16;" allow="autoplay; fullscreen; popups"></iframe>`;
+  execPopScriptsInPage(popCfg.ads, false);
+  if(isUserGesture && !alreadyOpened){
+    const pick=pickPopDirectUrl(preferredUrl);
+    if(pick){
+      const opened=openAdExternalBrowser(pick, adConfig.ad_browser||'default');
+      if(!opened){
+        const host=document.getElementById('pop-injected-scripts');
+        if(host)host.insertAdjacentHTML('beforeend',`<div style="padding:8px;"><iframe src="${pick}" style="width:100%;height:260px;border:1px solid #334155;border-radius:12px;background:#fff;" allow="autoplay; fullscreen; popups"></iframe></div>`);
+      }
+    } else {
+      const zList=(popCfg?.zone_ids&&popCfg.zone_ids.length)?popCfg.zone_ids:(zoneIds||[]);
+      if(zList.length){
+        const zid=zList[Math.floor(Math.random()*zList.length)];
+        ensureZoneSdk(zid).then(ok=>{if(ok&&typeof window['show_'+zid]==='function'){try{window['show_'+zid]();}catch(e){}}});
+      }
     }
   }
 }
+
 function updatePopClockUI(){
   const clk=document.getElementById('pop-clk-num'), pr=document.getElementById('pop-prog-f'), st=document.getElementById('pop-status-txt');
-  const rb=document.getElementById('pop-resume-btn'), cb=document.getElementById('pop-claim-btn');
+  const cb=document.getElementById('pop-claim-btn');
   if(clk)clk.innerText=formatMMSS(popRemSec);
   const pct=popTotalSec>0?Math.min(100,Math.round(((popTotalSec-popRemSec)/popTotalSec)*100)):100;
   if(pr)pr.style.width=pct+'%';
   if(popRemSec<=0){
     if(st){st.style.color='#059669';st.innerText=T('popDone');}
-    if(rb)rb.style.display='none';
     if(cb)cb.style.display='block';
   } else if(popPaused){
-    if(st){st.style.color='#dc2626';st.innerText=T('popPaused');}
-    if(rb)rb.style.display='block';
+    if(st){st.style.color='#fca5a5';st.innerText=T('popPaused');}
     if(cb)cb.style.display='none';
   } else {
-    if(st){st.style.color='#475569';st.innerText=T('popRunning');}
-    if(rb)rb.style.display='none';
+    if(st){st.style.color='#cbd5e1';st.innerText=T('popRunning');}
     if(cb)cb.style.display='none';
   }
+  syncFramePauseState();
 }
+
 async function openPopTimerModal(){
   if(popTimerIv){clearInterval(popTimerIv);popTimerIv=null;}
-  popScriptsInjected=false;
-  popFrameLoaded=false;
   document.getElementById('pop-m-title').innerText=T('popCardT');
-  document.getElementById('pop-resume-btn').innerText=T('popResume');
   document.getElementById('pop-claim-btn').innerText=T('popClaim');
   document.getElementById('pop-timer-modal').style.display='flex';
 
-  const hadPre=!!popCfg;
-  if(hadPre)triggerPopunderClick(true);
-
   const r=await fetch('/api/pop_ads/'+userId+'?_t='+Date.now());
   popCfg=await r.json();
-  if(!hadPre)triggerPopunderClick(false);
 
   popTotalSec=popCfg.total_sec||120;
   popRemSec=popTotalSec;
@@ -8790,6 +8824,9 @@ async function openPopTimerModal(){
   popSincePause=0;
   popPaused=false;
   document.getElementById('pop-m-sub').innerText=`🪙 +${popCfg.pop_coin} ${T('coins')} • ⏱ ${formatMMSS(popTotalSec)}`+(popStopSec>0?` • ⏸ ${popStopSec}s`:'');
+
+  execPopScriptsInPage(popCfg.ads, true);
+  reloadPopFrame(false);
 
   const sr=await fetch('/api/pop_start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:userId})});
   const sd=await sr.json();
@@ -8804,22 +8841,24 @@ async function openPopTimerModal(){
     if(popRemSec>0 && popStopSec>0 && popSincePause>=popStopSec){
       popPaused=true;
       popSincePause=0;
+      execPopScriptsInPage(popCfg?.ads, true);
+      reloadPopFrame(true);
     }
     updatePopClockUI();
     if(popRemSec<=0){clearInterval(popTimerIv);popTimerIv=null;}
   },1000);
 }
-function resumePopTimer(){
+
+function resumePopTimer(preferredUrl, alreadyOpened){
   if(popRemSec<=0)return;
-  triggerPopunderClick(true);
+  triggerPopunderClick(true, preferredUrl, alreadyOpened);
   popPaused=false;
   popSincePause=0;
   updatePopClockUI();
 }
+
 function closePopTimerModal(){
   if(popTimerIv){clearInterval(popTimerIv);popTimerIv=null;}
-  popScriptsInjected=false;
-  popFrameLoaded=false;
   document.getElementById('pop-timer-modal').style.display='none';
   const box=document.getElementById('pop-banners-area');
   if(box)box.innerHTML='';
