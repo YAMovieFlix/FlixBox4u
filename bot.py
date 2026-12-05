@@ -5484,14 +5484,21 @@ def api_send_tutorial():
 # ==========================================
 # LOG CHANNEL STREAMING SERVER + 10 HIGH-QUALITY PLAYERS
 # ==========================================
+RESOLVED_LOG_CHATS = set()
+
 def get_stream_doc_sync(code):
     sdoc = sync_db["stream_links"].find_one({"_id": code})
     if not sdoc:
         return None
     if not sdoc.get("file_size") and getattr(app, "is_connected", False):
         try:
-            fut = asyncio.run_coroutine_threadsafe(app.get_messages(parse_chat_target(sdoc["log_chat_id"]), int(sdoc["log_msg_id"])), loop)
-            msg = fut.result(timeout=8)
+            async def _fetch_meta():
+                ct = parse_chat_target(sdoc["log_chat_id"])
+                if str(ct) not in RESOLVED_LOG_CHATS:
+                    await app.get_chat(ct)
+                    RESOLVED_LOG_CHATS.add(str(ct))
+                return await app.get_messages(ct, int(sdoc["log_msg_id"]))
+            msg = asyncio.run_coroutine_threadsafe(_fetch_meta(), loop).result(timeout=10)
             media = msg.video or msg.document or msg.audio or msg.animation
             if media:
                 f_size = int(getattr(media, "file_size", 0) or 0)
@@ -5499,8 +5506,16 @@ def get_stream_doc_sync(code):
                 f_name = getattr(media, "file_name", None) or sdoc.get("file_name", "video.mp4")
                 sync_db["stream_links"].update_one({"_id": code}, {"$set": {"file_size": f_size, "mime_type": m_type, "file_name": f_name}})
                 sdoc["file_size"], sdoc["mime_type"], sdoc["file_name"] = f_size, m_type, f_name
-        except: pass
+        except Exception as e:
+            print("get_stream_doc_sync meta err:", e, flush=True)
     return sdoc
+
+def _safe_stream_filename(sdoc, fname=None):
+    raw = fname or sdoc.get("file_name") or "video.mp4"
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw)).strip("_") or "video.mp4"
+    if "." not in clean:
+        clean += ".mp4"
+    return clean
 
 @web.route('/stream/<stream_code>', methods=['GET', 'HEAD'])
 @web.route('/stream/<stream_code>/<path:fname>', methods=['GET', 'HEAD'])
@@ -5513,7 +5528,7 @@ def stream_log_file(stream_code, fname=None):
 
     file_size = int(sdoc.get("file_size") or 0)
     mime_type = sdoc.get("mime_type") or "video/mp4"
-    file_name = fname or sdoc.get("file_name") or "video.mp4"
+    file_name = _safe_stream_filename(sdoc, fname)
     if not mime_type.startswith(("video/", "audio/")):
         ext = file_name.lower().rsplit(".", 1)[-1] if "." in file_name else "mp4"
         mime_type = {"mkv": "video/x-matroska", "webm": "video/webm", "avi": "video/x-msvideo", "mov": "video/quicktime"}.get(ext, "video/mp4")
@@ -5547,9 +5562,12 @@ def stream_log_file(stream_code, fname=None):
     headers = {
         "Content-Type": mime_type,
         "Accept-Ranges": "bytes",
-        "Content-Disposition": f'{disp}; filename="{quote(file_name)}"',
+        "Content-Disposition": f'{disp}; filename="{file_name}"',
         "Access-Control-Allow-Origin": "*",
-        "Cache-Control": "public, max-age=3600"
+        "Access-Control-Allow-Headers": "Range, Origin, Content-Type",
+        "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
+        "X-Accel-Buffering": "no",
+        "Cache-Control": "no-store"
     }
     if file_size > 0:
         headers["Content-Length"] = str(req_len)
@@ -5568,44 +5586,74 @@ def stream_log_file(stream_code, fname=None):
         q = queue.Queue(maxsize=4)
         stop_ev = threading.Event()
 
-        async def _pump():
-            try:
-                msg = await app.get_messages(parse_chat_target(sdoc["log_chat_id"]), int(sdoc["log_msg_id"]))
-                if not msg or not (msg.video or msg.document or msg.audio or msg.animation):
-                    q.put(None)
-                    return
-                idx = 0
-                sent_bytes = 0
-                kwargs = {"offset": offset_chunks}
-                if limit_chunks > 0:
-                    kwargs["limit"] = limit_chunks
-                async for part in app.stream_media(msg, **kwargs):
-                    if stop_ev.is_set():
+        async def _stream_target(target):
+            idx = 0
+            sent_bytes = 0
+            kwargs = {"offset": offset_chunks}
+            if limit_chunks > 0:
+                kwargs["limit"] = limit_chunks
+            async for part in app.stream_media(target, **kwargs):
+                if stop_ev.is_set():
+                    break
+                if idx == 0 and first_cut > 0:
+                    part = part[first_cut:]
+                if req_len > 0:
+                    rem = req_len - sent_bytes
+                    if rem <= 0:
                         break
-                    if idx == 0 and first_cut > 0:
-                        part = part[first_cut:]
-                    if req_len > 0:
-                        rem = req_len - sent_bytes
-                        if rem <= 0:
+                    if len(part) > rem:
+                        part = part[:rem]
+                if part:
+                    sent_bytes += len(part)
+                    while not stop_ev.is_set():
+                        try:
+                            q.put(bytes(part), timeout=1.0)
                             break
-                        if len(part) > rem:
-                            part = part[:rem]
-                    if part:
-                        sent_bytes += len(part)
-                        while not stop_ev.is_set():
-                            try:
-                                q.put(part, timeout=1.0)
-                                break
-                            except queue.Full:
-                                continue
-                    idx += 1
-                    if req_len > 0 and sent_bytes >= req_len:
-                        break
+                        except queue.Full:
+                            continue
+                idx += 1
+                if req_len > 0 and sent_bytes >= req_len:
+                    break
+            return sent_bytes
+
+        async def _pump():
+            sent = 0
+            try:
+                ct = parse_chat_target(sdoc["log_chat_id"])
+                if str(ct) not in RESOLVED_LOG_CHATS:
+                    try:
+                        await app.get_chat(ct)
+                        RESOLVED_LOG_CHATS.add(str(ct))
+                    except: pass
+                try:
+                    msg = await app.get_messages(ct, int(sdoc["log_msg_id"]))
+                    if msg and (msg.video or msg.document or msg.audio or msg.animation):
+                        sent = await _stream_target(msg)
+                except Exception as e1:
+                    print(f"Log msg stream fallback ({stream_code}): {e1}", flush=True)
+
+                if sent == 0 and not stop_ev.is_set() and sdoc.get("file_id"):
+                    try:
+                        sent = await _stream_target(sdoc["file_id"])
+                    except Exception as e2:
+                        print(f"Direct file_id stream fallback ({stream_code}): {e2}", flush=True)
             except Exception as ex:
                 print(f"Stream Pump Error ({stream_code}): {ex}", flush=True)
-            finally:
-                try: q.put(None, timeout=1.0)
-                except: pass
+
+            if sent == 0 and not stop_ev.is_set() and BOT_TOKEN and (file_size == 0 or file_size <= 20 * 1024 * 1024) and sdoc.get("file_id"):
+                try:
+                    gf = get_tg_http().get(f"https://api.telegram.org/bot{BOT_TOKEN}/getFile", params={"file_id": sdoc["file_id"]}, timeout=10).json()
+                    if gf.get("ok") and gf.get("result", {}).get("file_path"):
+                        fpath = gf["result"]["file_path"]
+                        rh = {"Range": f"bytes={start}-{end}"} if (is_partial and file_size > 0) else {}
+                        with get_tg_http().get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fpath}", headers=rh, stream=True, timeout=60) as vr:
+                            for ch in vr.iter_content(chunk_size=65536):
+                                if stop_ev.is_set(): break
+                                if ch: q.put(ch)
+                except Exception as e3:
+                    print(f"HTTP Bot API stream fallback ({stream_code}): {e3}", flush=True)
+            try: q.put(None, timeout=1.0)
+            except: pass
 
         asyncio.run_coroutine_threadsafe(_pump(), loop)
         try:
@@ -5619,7 +5667,7 @@ def stream_log_file(stream_code, fname=None):
         finally:
             stop_ev.set()
 
-    return Response(stream_generator(), 206 if is_partial else 200, headers=headers, direct_passthrough=True)
+    return Response(stream_generator(), 206 if is_partial else 200, headers=headers)
 
 PLAYER_LAUNCHER_HTML = r"""<!DOCTYPE html>
 <html>
@@ -5645,12 +5693,14 @@ p{margin:0 0 14px 0;font-size:13px;color:#cbd5e1;line-height:1.5}
 <div class="card">
   <div class="badge">{{ player_name }}</div>
   <h2>{{ title }}</h2>
-  <p>অ্যাপ অটোমেটিক না খুললে নিচের <b>Open in {{ player_name }}</b> বাটনে ক্লিক করুন অথবা <b>Web HD Player</b> দিয়ে সরাসরি দেখুন।</p>
+  <p>অ্যাপ অটোমেটিক না খুললে নিচের <b>Open in {{ player_name }}</b>, <b>Open with Any Phone Player</b> অথবা <b>Web HD Player</b> দিয়ে সরাসরি দেখুন।</p>
   <a id="open-app" class="btn b1" href="{{ deep_link }}">🚀 Open in {{ player_name }}</a>
   {% if alt_link %}<a class="btn b2" href="{{ alt_link }}">⚡ Alternate {{ player_name }} Link</a>{% endif %}
-  <a class="btn b2" href="{{ watch_url }}">🌐 Watch in Web HD Player</a>
+  <a class="btn b2" href="{{ any_player_link }}">📱 Open with Any Phone Player (Chooser)</a>
+  <a class="btn b2" href="{{ watch_url }}">🌐 Watch in Web HD Player (Browser)</a>
   <a class="btn b3" href="{{ stream_url }}?dl=1">⬇️ Direct Download (MP4)</a>
-  <button class="btn b3" onclick="navigator.clipboard.writeText('{{ stream_url }}');this.innerText='✅ Stream URL Copied!'">📋 Copy Stream URL (Kodi / Any Player)</button>
+  <button class="btn b3" onclick="navigator.clipboard.writeText('{{ stream_url }}');this.innerText='✅ HTTPS Stream URL Copied!'">📋 Copy HTTPS Stream URL</button>
+  <button class="btn b3" onclick="navigator.clipboard.writeText('{{ http_stream_url }}');this.innerText='✅ HTTP Stream URL Copied!'">📋 Copy HTTP Stream URL</button>
   <div class="grid">
     <a class="mini" href="/play/vlc/{{ code }}">🎬 VLC</a>
     <a class="mini" href="/play/mx/{{ code }}">📱 MX Player</a>
@@ -5661,7 +5711,7 @@ p{margin:0 0 14px 0;font-size:13px;color:#cbd5e1;line-height:1.5}
     <a class="mini" href="/play/splayer/{{ code }}">⚡ SPlayer</a>
     <a class="mini" href="/play/xplayer/{{ code }}">🎞️ XPlayer</a>
     <a class="mini" href="/play/nplayer/{{ code }}">🎧 nPlayer</a>
-    <a class="mini" href="/watch/{{ code }}">📺 Kodi / Web</a>
+    <a class="mini" href="/play/kodi/{{ code }}">📺 Kodi</a>
   </div>
 </div>
 {% if auto_launch %}
@@ -5682,7 +5732,8 @@ body{margin:0;min-height:100vh;background:#090d16;color:#fff;font-family:system-
 .v-box{width:100%;border-radius:16px;overflow:hidden;background:#000;border:1.5px solid rgba(99,102,241,.45);box-shadow:0 12px 32px rgba(0,0,0,.6)}
 video{width:100%;max-height:62vh;display:block;background:#000}
 h2{font-size:18px;margin:12px 2px 6px 2px}
-.note{font-size:12px;color:#94a3b8;margin-bottom:12px}
+.note{font-size:12px;color:#94a3b8;margin-bottom:10px}
+.v-msg{font-size:12px;color:#fbbf24;margin-bottom:10px;display:none}
 .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
 .pbtn{display:flex;align-items:center;justify-content:center;gap:6px;padding:11px 10px;border-radius:12px;background:linear-gradient(90deg,#4f46e5,#7c3aed);color:#fff;text-decoration:none;font-size:13px;font-weight:700;border:none;cursor:pointer}
 .pbtn.alt{background:linear-gradient(90deg,#ff512f,#dd2476)}
@@ -5695,48 +5746,67 @@ h2{font-size:18px;margin:12px 2px 6px 2px}
     <video id="hdv" controls autoplay playsinline preload="metadata" src="{{ stream_url }}"></video>
   </div>
   <h2>🎬 {{ title }}</h2>
-  <div class="note">🖼️ Google Photos / Gallery-তে সেভ করতে বা যেকোনো অ্যাপে চালাতে নিচের বাটন ব্যবহার করুন:</div>
+  <div id="v-msg" class="v-msg">⚠️ ব্রাউজারে এই ভিডিও ফরম্যাট সাপোর্ট না করলে নিচের Any Phone Player / VLC / MX Player বাটনে চাপ দিন।</div>
+  <div class="note">🖼️ সরাসরি প্লেয়ার অ্যাপে বা ব্রাউজারে স্ট্রিম করতে নিচের বাটন ব্যবহার করুন:</div>
   <div class="grid">
+    <a class="pbtn alt" href="{{ any_player_link }}" style="grid-column:span 2;">📱 Open with Any Phone Video Player</a>
     <a class="pbtn" href="/play/vlc/{{ code }}">🎬 VLC Player</a>
     <a class="pbtn" href="/play/mx/{{ code }}">📱 MX Player</a>
     <a class="pbtn" href="/play/playit/{{ code }}">▶️ PlayIt</a>
-    <a class="pbtn alt" href="{{ stream_url }}?dl=1">🖼️ Save for Google Photos</a>
+    <a class="pbtn alt" href="{{ stream_url }}?dl=1">🖼️ Save / Google Photos</a>
     <a class="pbtn" href="/play/kmplayer/{{ code }}">🎥 KMPlayer</a>
     <a class="pbtn" href="/play/nova/{{ code }}">🌟 Nova Player</a>
     <a class="pbtn" href="/play/splayer/{{ code }}">⚡ SPlayer</a>
     <a class="pbtn" href="/play/xplayer/{{ code }}">🎞️ XPlayer</a>
     <a class="pbtn" href="/play/nplayer/{{ code }}">🎧 nPlayer</a>
-    <button class="pbtn dark" onclick="navigator.clipboard.writeText('{{ stream_url }}');this.innerText='✅ Copied for Kodi!'">📺 Copy Kodi URL</button>
+    <a class="pbtn" href="/play/kodi/{{ code }}">📺 Kodi Player</a>
+    <button class="pbtn dark" style="grid-column:span 2;" onclick="navigator.clipboard.writeText('{{ stream_url }}');this.innerText='✅ HTTPS Stream URL Copied!'">📋 Copy Direct Stream URL</button>
   </div>
 </div>
+<script>
+document.getElementById('hdv').onerror=function(){document.getElementById('v-msg').style.display='block';};
+</script>
 </body>
 </html>"""
+
+def _build_player_urls(stream_code, sdoc):
+    conf = get_sync_ad_meta()["conf"]
+    live_url = get_live_web_url(conf).rstrip("/")
+    fname = _safe_stream_filename(sdoc)
+    stream_url = f"{live_url}/stream/{stream_code}/{fname}"
+    host_path = re.sub(r"^https?://", "", stream_url)
+    http_stream_url = f"http://{host_path}"
+    watch_url = f"{live_url}/watch/{stream_code}"
+    scheme = "https" if stream_url.startswith("https://") else "http"
+    return stream_url, http_stream_url, host_path, watch_url, scheme
 
 @web.route('/play/<player>/<stream_code>')
 def player_launcher(player, stream_code):
     sdoc = get_stream_doc_sync(stream_code)
     if not sdoc:
         return "❌ Stream link not found!", 404
-    conf = get_sync_ad_meta()["conf"]
-    live_url = get_live_web_url(conf).rstrip("/")
-    fname = quote(sdoc.get("file_name") or "video.mp4")
-    stream_url = f"{live_url}/stream/{stream_code}/{fname}"
-    watch_url = f"{live_url}/watch/{stream_code}"
+    stream_url, http_stream_url, host_path, watch_url, scheme = _build_player_urls(stream_code, sdoc)
     title = sdoc.get("title") or "Video"
     enc_title = quote(title)
-    host_path = re.sub(r"^https?://", "", stream_url)
+    fb_url = quote(watch_url, safe="")
 
+    def _intent(pkg=None, use_type=True, extra=""):
+        pkg_part = f"package={pkg};" if pkg else ""
+        type_part = "type=video/*;" if use_type else ""
+        return f"intent://{host_path}#Intent;action=android.intent.action.VIEW;scheme={scheme};{type_part}{pkg_part}S.title={enc_title};S.browser_fallback_url={fb_url};{extra}end"
+
+    any_player_link = _intent(None, True)
     p_map = {
-        "vlc": ("🎬 VLC Player", f"vlc://{stream_url}", f"intent://{host_path}#Intent;package=org.videolan.vlc;type=video/*;S.title={enc_title};end", True),
-        "mx": ("📱 MX Player", f"intent://{host_path}#Intent;package=com.mxtech.videoplayer.ad;type=video/*;S.title={enc_title};end", f"intent://{host_path}#Intent;package=com.mxtech.videoplayer.pro;type=video/*;S.title={enc_title};end", True),
-        "playit": ("▶️ PlayIt Player", f"playit://playerv2/video?url={quote(stream_url)}", f"intent://{host_path}#Intent;package=com.playit.videoplayer;type=video/*;S.title={enc_title};end", True),
-        "gphotos": ("🖼️ Google Photos / Web HD", f"intent://{host_path}#Intent;package=com.google.android.apps.photos;type=video/*;end", f"{stream_url}?dl=1", False),
-        "kmplayer": ("🎥 KMPlayer", f"kmplayer://{stream_url}", f"intent://{host_path}#Intent;package=com.kmplayer;type=video/*;S.title={enc_title};end", True),
-        "nova": ("🌟 Nova Video Player", f"intent://{host_path}#Intent;package=org.courville.nova;type=video/*;S.title={enc_title};end", stream_url, True),
-        "splayer": ("⚡ SPlayer", f"splayer://{stream_url}", f"intent://{host_path}#Intent;package=com.splayer;type=video/*;S.title={enc_title};end", True),
-        "xplayer": ("🎞️ XPlayer", f"intent://{host_path}#Intent;package=video.player.videoplayer;type=video/*;S.title={enc_title};end", stream_url, True),
-        "nplayer": ("🎧 nPlayer", f"nplayer-{stream_url}", stream_url, True),
-        "kodi": ("📺 Kodi / Web HD", watch_url, stream_url, False)
+        "vlc": ("🎬 VLC Player", _intent("org.videolan.vlc", True), _intent("org.videolan.vlc", False), True),
+        "mx": ("📱 MX Player", _intent("com.mxtech.videoplayer.ad", True), _intent("com.mxtech.videoplayer.pro", True), True),
+        "playit": ("▶️ PlayIt Player", _intent("com.playit.videoplayer", True), f"playit://playerv2/video?url={quote(stream_url)}", True),
+        "gphotos": ("🖼️ Google Photos / Web HD", watch_url, f"{stream_url}?dl=1", False),
+        "kmplayer": ("🎥 KMPlayer", _intent("com.kmplayer", True), f"kmplayer://{stream_url}", True),
+        "nova": ("🌟 Nova Video Player", _intent("org.courville.nova", True), _intent("org.courville.nova", False), True),
+        "splayer": ("⚡ SPlayer", f"splayer://player?url={quote(stream_url)}&title={enc_title}", _intent("com.splayer", True), True),
+        "xplayer": ("🎞️ XPlayer", _intent("video.player.videoplayer", True), _intent("video.player.videoplayer", False), True),
+        "nplayer": ("🎧 nPlayer", f"nplayer-{stream_url}", _intent("com.newin.nplayer.pro", True), True),
+        "kodi": ("📺 Kodi Player", _intent("org.xbmc.kodi", True), watch_url, True)
     }
     pname, dlink, alink, auto_l = p_map.get(player.lower(), ("📺 HD Player", watch_url, stream_url, False))
     if player.lower() == "gphotos":
@@ -5744,7 +5814,8 @@ def player_launcher(player, stream_code):
     return render_template_string(
         PLAYER_LAUNCHER_HTML,
         player_name=pname, title=title, deep_link=dlink, deep_link_json=json.dumps(dlink),
-        alt_link=alink, watch_url=watch_url, stream_url=stream_url, code=stream_code, auto_launch=auto_l
+        any_player_link=any_player_link, alt_link=alink, watch_url=watch_url,
+        stream_url=stream_url, http_stream_url=http_stream_url, code=stream_code, auto_launch=auto_l
     )
 
 @web.route('/watch/<stream_code>')
@@ -5752,12 +5823,10 @@ def watch_hd_page(stream_code):
     sdoc = get_stream_doc_sync(stream_code)
     if not sdoc:
         return "❌ Stream link not found!", 404
-    conf = get_sync_ad_meta()["conf"]
-    live_url = get_live_web_url(conf).rstrip("/")
-    fname = quote(sdoc.get("file_name") or "video.mp4")
-    stream_url = f"{live_url}/stream/{stream_code}/{fname}"
-    return render_template_string(WATCH_HD_HTML, title=sdoc.get("title") or "Video", stream_url=stream_url, code=stream_code)
-
+    stream_url, _, host_path, watch_url, scheme = _build_player_urls(stream_code, sdoc)
+    title = sdoc.get("title") or "Video"
+    any_player_link = f"intent://{host_path}#Intent;action=android.intent.action.VIEW;scheme={scheme};type=video/*;S.title={quote(title)};S.browser_fallback_url={quote(watch_url, safe='')};end"
+    return render_template_string(WATCH_HD_HTML, title=title, stream_url=stream_url, any_player_link=any_player_link, code=stream_code)
 def create_ad_token(uid, kind, target, min_sec):
     tok = secrets.token_urlsafe(16)
     now = time.time()
