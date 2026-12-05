@@ -5691,7 +5691,6 @@ p{margin:0 0 14px 0;font-size:13px;color:#cbd5e1;line-height:1.5}
 .mini{background:rgba(255,255,255,.08);color:#e2e8f0;text-decoration:none;padding:9px 8px;border-radius:10px;font-size:12px;font-weight:700;border:1px solid rgba(255,255,255,.12);display:block}
 </style>
 </head>
-<meta name="419dbc012d5fd549d76b9ec41ea466c4bfaa3371" content="419dbc012d5fd549d76b9ec41ea466c4bfaa3371" />
 <body>
 <div class="card">
   <div class="badge">{{ player_name }}</div>
