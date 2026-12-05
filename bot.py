@@ -8642,39 +8642,45 @@ function formatMMSS(sec){
 window.addEventListener('message',function(ev){
   if(ev&&ev.data&&ev.data.popOpenUrl){openTgLink(ev.data.popOpenUrl);}
 });
+let popScriptsInjected=false, popFrameLoaded=false;
+
 function execPopScriptsInPage(ads){
   const host=document.getElementById('pop-injected-scripts');
-  if(!host||!ads)return;
+  if(!host||!ads||popScriptsInjected)return;
+  popScriptsInjected=true;
   host.innerHTML='';
   ads.forEach(a=>{
-    if(a.kind==='url'||!a.code)return;
+    if(a.kind!=='popscript'||!a.code)return;
     const tmp=document.createElement('div');
     tmp.innerHTML=a.code;
     tmp.querySelectorAll('script').forEach(oldS=>{
       const txt=(oldS.textContent||'').trim();
-      if(txt && txt.includes('document.write'))return;
+      if(txt && (txt.includes('document.write') || txt.includes('atOptions')))return;
       const ns=document.createElement('script');
       for(const attr of oldS.attributes){ns.setAttribute(attr.name,attr.value);}
-      if(oldS.src){
-        ns.src=oldS.src+(oldS.src.includes('?')?'&':'?')+'_pt='+Date.now();
-      } else if(txt){
-        ns.textContent=txt;
-      }
+      if(txt)ns.textContent=txt;
       host.appendChild(ns);
     });
   });
 }
-function triggerPopunderClick(){
+function triggerPopunderClick(isUserGesture){
   if(!popCfg||!popCfg.ads)return;
   execPopScriptsInPage(popCfg.ads);
   const urls=popCfg.ads.filter(a=>a.kind==='url'&&a.code);
-  if(urls.length){
+  if(urls.length && isUserGesture){
     const pick=urls[Math.floor(Math.random()*urls.length)].code;
-    openTgLink(pick);
+    const opened=openAdExternalBrowser(pick, adConfig.ad_browser||'default');
+    if(!opened){
+      const host=document.getElementById('pop-injected-scripts');
+      if(host)host.insertAdjacentHTML('beforeend',`<div style="padding:8px;"><iframe src="${pick}" style="width:100%;height:260px;border:1px solid #334155;border-radius:12px;background:#fff;" allow="autoplay; fullscreen; popups"></iframe></div>`);
+    }
   }
-  const box=document.getElementById('pop-banners-area');
-  if(box){
-    box.innerHTML=`<iframe src="/pop_frame?mode=all&_t=${Date.now()}" allow="autoplay; fullscreen; popups"></iframe>`;
+  if(!popFrameLoaded){
+    popFrameLoaded=true;
+    const box=document.getElementById('pop-banners-area');
+    if(box){
+      box.innerHTML=`<iframe src="/pop_frame?_t=${Date.now()}" style="flex:1;width:100%;min-height:420px;border:none;display:block;background:#090d16;" allow="autoplay; fullscreen; popups"></iframe>`;
+    }
   }
 }
 function updatePopClockUI(){
